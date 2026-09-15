@@ -64,12 +64,13 @@ pub fn build_and_sign_eip1559_transaction(
     let http_payload = format!(
         "POST / HTTP/1.1\r\n\
          Host: {host_domain}\r\n\
-         User-Agent: robinhood-mint-bot/0.1\r\n\
+         User-Agent: {}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: keep-alive\r\n\
          \r\n\
          {json_rpc}",
+        crate::transport::socket::BROWSER_USER_AGENT,
         json_rpc.len()
     )
     .into_bytes();
@@ -85,12 +86,13 @@ pub fn format_raw_json_rpc_post(host_domain: &str, json_body: &str) -> Vec<u8> {
     format!(
         "POST / HTTP/1.1\r\n\
          Host: {host_domain}\r\n\
-         User-Agent: robinhood-mint-bot/0.1\r\n\
+         User-Agent: {}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: keep-alive\r\n\
          \r\n\
          {json_body}",
+        crate::transport::socket::BROWSER_USER_AGENT,
         json_body.len()
     )
     .into_bytes()
