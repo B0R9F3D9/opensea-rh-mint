@@ -20,11 +20,38 @@ pub fn create_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+pub const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
 pub async fn connect_low_latency_tcp(addr: SocketAddr) -> anyhow::Result<TcpStream> {
     let tcp_stream = TcpStream::connect(addr).await?;
     let sock = SockRef::from(&tcp_stream);
     sock.set_nodelay(true)?;
-    sock.set_keepalive(true)?;
+
+    // Aggressive keepalive: probe every 1 second
+    #[allow(unused_mut)]
+    let mut keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(1))
+        .with_interval(std::time::Duration::from_secs(1));
+    #[cfg(target_os = "linux")]
+    {
+        keepalive = keepalive.with_retries(3);
+    }
+    let _ = sock.set_tcp_keepalive(&keepalive);
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let val: libc::c_int = 1;
+        libc::setsockopt(
+            tcp_stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &val as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
     let _ = sock.set_send_buffer_size(128 * 1024);
     let _ = sock.set_recv_buffer_size(128 * 1024);
     Ok(tcp_stream)

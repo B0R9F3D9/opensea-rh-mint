@@ -19,6 +19,12 @@ pub struct ExecutionReport {
 pub fn lock_process_memory() {
     #[cfg(target_os = "linux")]
     unsafe {
+        let rlim = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim);
+
         let res = libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
         if res != 0 {
             tracing::warn!("mlockall failed with errno {}", *libc::__errno_location());
@@ -65,6 +71,9 @@ pub fn fast_write_and_flush(
             ));
         }
         match Pin::new(&mut *stream).poll_write(&mut cx, &payload[written..]) {
+            Poll::Ready(Ok(0)) => {
+                return Err(anyhow::anyhow!("Socket closed by peer (0 bytes written)"));
+            }
             Poll::Ready(Ok(n)) => {
                 written += n;
             }
@@ -100,39 +109,32 @@ pub async fn drain_http_response(
     stream: &mut TlsStream<TcpStream>,
     timeout: Duration,
 ) -> anyhow::Result<HttpResponse> {
-    let mut parser = ResponseParser::new();
-    let mut buf = [0u8; 4096];
-    let deadline = Instant::now() + timeout;
+    use tokio::io::AsyncReadExt;
 
-    while Instant::now() < deadline {
-        let read_future = async {
-            use tokio::io::AsyncReadExt;
-            stream.read(&mut buf).await
-        };
+    tokio::time::timeout(timeout, async {
+        let mut parser = ResponseParser::new();
+        let mut buf = [0u8; 4096];
 
-        match tokio::time::timeout(Duration::from_millis(500), read_future).await {
-            Ok(Ok(0)) => {
-                return Err(anyhow::anyhow!("Connection closed by peer before full HTTP response"));
+        loop {
+            let n = stream
+                .read(&mut buf)
+                .await
+                .map_err(|e| anyhow::anyhow!("Read error from stream: {e}"))?;
+
+            if n == 0 {
+                return Err(anyhow::anyhow!(
+                    "Connection closed by peer before full HTTP response"
+                ));
             }
-            Ok(Ok(n)) => {
-                parser.feed(&buf[..n]);
-                if let Some(resp) = parser.try_parse()? {
-                    return Ok(resp);
-                }
-            }
-            Ok(Err(e)) => {
-                return Err(anyhow::anyhow!("Read error from stream: {e}"));
-            }
-            Err(_) => {
-                // Timeout on this individual chunk read, check overall deadline
-                if Instant::now() >= deadline {
-                    break;
-                }
+
+            parser.feed(&buf[..n]);
+            if let Some(resp) = parser.try_parse()? {
+                return Ok(resp);
             }
         }
-    }
-
-    Err(anyhow::anyhow!("Timed out waiting for complete HTTP response"))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out waiting for complete HTTP response"))?
 }
 
 /// Dispatches raw HTTP wire bytes and awaits response.
