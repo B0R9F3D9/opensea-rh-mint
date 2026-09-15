@@ -1,0 +1,33 @@
+[network]
+chain_id = 4663 # Robinhood Mainnet (46630 for Testnet)
+sequencer_domain = "sequencer.mainnet.chain.robinhood.com"
+sequencer_feed_ws = "wss://feed.mainnet.chain.robinhood.com"
+read_rpc_url = "https://rpc.mainnet.chain.robinhood.com"
+l1_rpc_url = "https://ethereum-rpc.publicnode.com"
+l1_sequencer_inbox = "0xBd0D173EEb87D57A09521c24388a12789F33ba96"
+
+# Verified Sequencer Signer Address (anchored on L1 SequencerInbox BatchPoster)
+sequencer_signer_address = "0xDaa526086787d9DEbE1D7F3FFdb1fE50cf8687F4"
+
+# Optional: Pin to specific benchmarked Envoy ingress IP (e.g. "3.141.111.43:443"). If empty, auto-resolves DNS.
+selected_ingress_ip = "3.141.111.43:443"
+
+[wallet]
+# Set funded private key here or via ROBINHOOD_PRIVATE_KEY environment variable
+private_key = ""
+
+[drop]
+seadrop_address = "0x00005EA00Ac477B1030CE78506496e8C2dE24bf5"
+nft_contract = "0x116EaA62241751E0c98dA43d458600c6C17cD361"
+fee_recipient = "0x0000a26b00c1F0DF003000390027140000fAa719"
+quantity = 1
+
+[timing]
+target_timestamp = 0         # 0 = auto-sync from onchain publicDrop.startTime on launch
+submission_offset_ms = 0     # Empirical lead/lag offset (ms)
+spin_lead_time_ms = 30       # Monotonic spin-wait window before submission
+gas_limit = 800000           # Fixed gas limit with safety margin
+base_fee_multiplier = 3.0    # Multiplier applied to ArbGasInfo perArbGasTotal
+max_priority_fee_per_gas = 0 # 0.00 Gwei floor for node validation
+core_id = 1                  # Dedicated CPU core for HFT trigger thread
+enable_dual_fire = true      # Experimental dual-fire (default false)
