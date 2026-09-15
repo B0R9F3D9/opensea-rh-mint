@@ -368,7 +368,8 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         "  Spin Lead Time:          {} ms",
         cfg.timing.spin_lead_time_ms
     );
-    println!("  Target CPU Core:         {}", cfg.timing.core_id);
+    println!("  Primary CPU Core:        {}", cfg.timing.primary_core_id);
+    println!("  Fallback CPU Core:       {}", cfg.timing.fallback_core_id);
     println!("  Dual-Fire Enabled:       {}", cfg.timing.enable_dual_fire);
 
     // 3. Pre-flight Gas & Nonce calculation
@@ -419,8 +420,21 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         prepared_tx.http_payload.len()
     );
 
-    // 5. Pre-warm Ingress TCP/TLS Connections
-    println!("\n⚡ PRE-WARMING DIRECT SEQUENCER INGRESS SOCKET...");
+    // 5. Pre-flight wait: If drop starts more than 5 seconds in the future, sleep BEFORE opening sockets!
+    // This protects the sockets from Envoy's idle_timeout (30-60s) which would otherwise disconnect or poison them.
+    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    if target_ts > now_sec + 5 {
+        let sleep_before_warmup = Duration::from_secs(target_ts - now_sec - 5);
+        println!(
+            "⏳ Drop starts in {}s. Sleeping for {:?} before opening sockets...",
+            target_ts - now_sec,
+            sleep_before_warmup
+        );
+        tokio::time::sleep(sleep_before_warmup).await;
+    }
+
+    // 6. Pre-warm Ingress TCP/TLS Connections at T - 5s
+    println!("\n⚡ CONNECTING DIRECT SEQUENCER INGRESS SOCKETS (T - 5s)...");
     let tls_config = transport::socket::create_tls_config()?;
     let (target_ingress_ip, target_socket_addr) = if let Some(ref ip) =
         cfg.network.selected_ingress_ip
@@ -476,25 +490,7 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         None
     };
 
-    // Warm-up query to verify channel readiness
-    let warmup_probe = signer::format_raw_json_rpc_post(
-        &cfg.network.sequencer_domain,
-        "{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x00\"]}",
-    );
-    let _ = transport::execution::fast_write_and_flush(
-        &mut primary_stream,
-        &warmup_probe,
-        Duration::from_millis(500),
-    )?;
-    let warmup_resp =
-        transport::execution::drain_http_response(&mut primary_stream, Duration::from_secs(3))
-            .await?;
-    println!(
-        "  ✅ Warmup probe completed: HTTP {}",
-        warmup_resp.status_code
-    );
-
-    // 6. Connect Persistent Feed Session & Pre-register Observer
+    // 7. Connect Persistent Feed Session & Pre-register Observer
     println!("\n📡 CONNECTING LIVE SEQUENCER FEED SESSION (STAGE 3 OBSERVER)...");
     println!(
         "  Feed WebSocket:          {}",
@@ -513,87 +509,151 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     println!("  Tracking Target Hash:    {}", prepared_tx.tx_hash);
     let feed_rx = feed_session.subscribe_tx(&prepared_tx.tx_hash).await;
 
-    let now_system = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
-    let target_system = (target_ts as i64 * 1000) + submission_offset_ms;
-    let wait_ms = target_system - now_system;
-
-    println!("\n⏱️ TIMING SCHEDULE:");
-    println!("  Current Time (Unix):     {now_system} ms");
-    println!("  Scheduled Target (Unix): {target_system} ms");
+    // Pre-fire safe socket verification at T - 4s (using eth_sendRawTransaction "0x00")
+    println!("🔥 Executing safe socket pre-warming at T - 4s (eth_sendRawTransaction '0x00')...");
+    let warmup_probe = signer::format_raw_json_rpc_post(
+        &cfg.network.sequencer_domain,
+        "{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x00\"]}",
+    );
+    let _ = transport::execution::fast_write_and_flush(
+        &mut primary_stream,
+        &warmup_probe,
+        Duration::from_millis(500),
+    )?;
+    let warmup_resp =
+        transport::execution::drain_http_response(&mut primary_stream, Duration::from_secs(2))
+            .await?;
     println!(
-        "  Time Remaining:          {wait_ms} ms ({:.2}s)",
-        wait_ms as f64 / 1000.0
+        "  ✅ Primary warmup probe completed: HTTP {}",
+        warmup_resp.status_code
     );
 
-    let submission_instant_opt = if wait_ms > 0 {
-        // Sleep coarsely until spin lead time
-        let spin_lead = cfg.timing.spin_lead_time_ms as i64;
-        if wait_ms > spin_lead {
-            let coarse_sleep = Duration::from_millis((wait_ms - spin_lead) as u64);
-            println!("  Sleeping coarsely for {coarse_sleep:?} before dedicated core spin-wait...");
-            tokio::time::sleep(coarse_sleep).await;
-        }
+    if let Some(ref mut fallback) = fallback_stream {
+        let _ = transport::execution::fast_write_and_flush(
+            fallback,
+            &warmup_probe,
+            Duration::from_millis(500),
+        )?;
+        let fb_warmup_resp =
+            transport::execution::drain_http_response(fallback, Duration::from_secs(2)).await?;
+        println!(
+            "  ✅ Fallback warmup probe completed: HTTP {}",
+            fb_warmup_resp.status_code
+        );
+    }
+    println!("✨ Channels verified and clear by T - 3s (zero socket traffic until fire trigger)");
 
-        // Convert the remaining deadline to a monotonic Instant!
-        let remaining_ms = (target_system
-            - SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64)
-            .max(0);
-        Some(Instant::now() + Duration::from_millis(remaining_ms as u64))
+    let target_unix_ns = ((target_ts as i64 * 1_000_000_000) + (submission_offset_ms * 1_000_000)) as u64;
+    let now_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    let wait_ns = target_unix_ns.saturating_sub(now_unix_ns);
+
+    println!("\n⏱️ NANOSECOND TIMING SCHEDULE:");
+    println!("  Current Time (Unix ns):  {now_unix_ns} ns");
+    println!("  Scheduled Target (ns):   {target_unix_ns} ns (Offset: {:+}ms)", submission_offset_ms);
+    println!(
+        "  Time Remaining:          {:.3} ms ({:.2}s)",
+        wait_ns as f64 / 1_000_000.0,
+        wait_ns as f64 / 1_000_000_000.0
+    );
+
+    let spin_lead_ns = (cfg.timing.spin_lead_time_ms as u64) * 1_000_000;
+    if target_unix_ns > now_unix_ns + spin_lead_ns {
+        let coarse_sleep = Duration::from_nanos(target_unix_ns - now_unix_ns - spin_lead_ns);
+        println!("  Sleeping coarsely for {:?} before dedicated core spin-wait...", coarse_sleep);
+        tokio::time::sleep(coarse_sleep).await;
+    }
+
+    let now_before_spin = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    let submission_instant_opt = if target_unix_ns > now_before_spin {
+        Some(Instant::now() + Duration::from_nanos(target_unix_ns - now_before_spin))
     } else {
         None
     };
 
     // =========================================================================
-    // STAGE 1: TRANSPORT SUBMISSION (DEDICATED FIRING OS THREAD)
+    // STAGE 1: TRANSPORT SUBMISSION (PARALLEL DUAL-FIRE ENGINE)
     // =========================================================================
-    println!("\n🚀 [STAGE 1/5] FIRING TRANSACTION VIA DEDICATED OS THREAD...");
-    let payload = prepared_tx.http_payload.clone();
-    let core_id = cfg.timing.core_id;
+    println!("\n🚀 [STAGE 1/5] FIRING TRANSACTION VIA PARALLEL DUAL-FIRE OS THREADS...");
+    let payload_primary = prepared_tx.http_payload.clone();
+    let payload_fallback = prepared_tx.http_payload.clone();
+    let core_primary = cfg.timing.primary_core_id;
+    let core_fallback = cfg.timing.fallback_core_id;
 
-    let (tx_chan, rx_chan) = tokio::sync::oneshot::channel();
+    let (tx_primary, rx_primary) = tokio::sync::oneshot::channel();
+    let (tx_fallback, rx_fallback) = tokio::sync::oneshot::channel();
+
     std::thread::Builder::new()
-        .name("hft-firing-core".into())
+        .name("hft-fire-primary".into())
         .spawn(move || {
-            transport::execution::pin_thread_to_core(core_id);
+            transport::execution::pin_thread_to_core(core_primary);
             if let Some(target_inst) = submission_instant_opt {
                 println!(
-                    "  🔥 Dedicated OS firing thread spinning on CPU core {}...",
-                    core_id
+                    "  🔥 Primary OS thread spinning on CPU core {}...",
+                    core_primary
                 );
                 while Instant::now() < target_inst {
                     std::hint::spin_loop();
                 }
             }
-
-            let write_res = transport::execution::fast_write_and_flush(
+            let res = transport::execution::fast_write_and_flush(
                 &mut primary_stream,
-                &payload,
-                Duration::from_millis(800),
+                &payload_primary,
+                Duration::from_millis(500),
             );
-
-            if let Some(ref mut fallback) = fallback_stream {
-                if let Err(e) = transport::execution::fast_write_and_flush(
-                    fallback,
-                    &payload,
-                    Duration::from_millis(500),
-                ) {
-                    tracing::warn!("Fallback dual-fire write error: {e}");
-                }
-            }
-
-            let _ = tx_chan.send((primary_stream, fallback_stream, write_res));
+            let _ = tx_primary.send((primary_stream, res));
         })
-        .map_err(|e| anyhow::anyhow!("Failed to spawn dedicated firing OS thread: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Failed to spawn primary firing OS thread: {e}"))?;
 
-    let (mut primary_stream, _fallback_stream, write_res) = rx_chan
+    let fallback_spawned = if let Some(mut fallback_s) = fallback_stream {
+        std::thread::Builder::new()
+            .name("hft-fire-fallback".into())
+            .spawn(move || {
+                transport::execution::pin_thread_to_core(core_fallback);
+                if let Some(target_inst) = submission_instant_opt {
+                    println!(
+                        "  🔥 Fallback OS thread spinning on CPU core {}...",
+                        core_fallback
+                    );
+                    while Instant::now() < target_inst {
+                        std::hint::spin_loop();
+                    }
+                }
+                let res = transport::execution::fast_write_and_flush(
+                    &mut fallback_s,
+                    &payload_fallback,
+                    Duration::from_millis(500),
+                );
+                let _ = tx_fallback.send((fallback_s, res));
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to spawn fallback firing OS thread: {e}"))?;
+        true
+    } else {
+        false
+    };
+
+    let (mut primary_stream, primary_res) = rx_primary
         .await
-        .map_err(|_| anyhow::anyhow!("Dedicated firing OS thread terminated unexpectedly"))?;
-    let (write_start, write_complete, flush_complete) = write_res?;
+        .map_err(|_| anyhow::anyhow!("Primary firing thread panicked"))?;
+
+    let mut fallback_tuple = if fallback_spawned {
+        rx_fallback.await.ok()
+    } else {
+        None
+    };
+
+    let (active_stream, write_start, write_complete, flush_complete) = if let Ok((ws, wc, fc)) = primary_res {
+        (&mut primary_stream, ws, wc, fc)
+    } else if let Some((ref mut fb_stream, Ok((ws, wc, fc)))) = fallback_tuple {
+        println!("  ⚠️ Primary write failed, seamlessly draining response from Fallback stream...");
+        (fb_stream, ws, wc, fc)
+    } else {
+        anyhow::bail!("Both Primary and Fallback writes failed!");
+    };
 
     let write_dur = write_complete.saturating_duration_since(write_start);
     let flush_dur = flush_complete.saturating_duration_since(write_complete);
     println!(
-        "  ✅ [Stage 1 Complete] Written in {:?}, Flushed in {:?}",
+        "  ✅ [Stage 1 Complete] Dispatched in parallel (write: {:?}, flush: {:?})",
         write_dur, flush_dur
     );
 
@@ -602,7 +662,7 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     // =========================================================================
     println!("\n📨 [STAGE 2/5] DRAINING SEQUENCER JSON-RPC RESPONSE...");
     let http_resp =
-        transport::execution::drain_http_response(&mut primary_stream, Duration::from_secs(5))
+        transport::execution::drain_http_response(active_stream, Duration::from_secs(5))
             .await?;
     println!("  HTTP Status: {}", http_resp.status_code);
 

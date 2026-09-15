@@ -1168,7 +1168,7 @@ pub async fn calibrate_probe(
         p_accepted: p_accepted_best,
         candidate_offsets_ms: candidate_offsets,
         probes_per_bucket,
-        cpu_core_id: cfg.timing.core_id,
+        cpu_core_id: cfg.timing.primary_core_id,
         base_fee_wei: base_fee,
         base_fee_multiplier: cfg.timing.base_fee_multiplier,
         max_priority_fee_per_gas: cfg.timing.max_priority_fee_per_gas,

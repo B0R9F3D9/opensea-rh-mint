@@ -44,8 +44,19 @@ pub struct TimingConfig {
     pub gas_limit: u64,
     pub base_fee_multiplier: f64,
     pub max_priority_fee_per_gas: u64,
-    pub core_id: usize,
+    #[serde(alias = "core_id", default = "default_primary_core")]
+    pub primary_core_id: usize,
+    #[serde(default = "default_fallback_core")]
+    pub fallback_core_id: usize,
     pub enable_dual_fire: bool,
+}
+
+fn default_primary_core() -> usize {
+    1
+}
+
+fn default_fallback_core() -> usize {
+    2
 }
 
 impl Config {
