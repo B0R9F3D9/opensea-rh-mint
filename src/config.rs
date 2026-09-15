@@ -43,6 +43,7 @@ pub struct TimingConfig {
     pub spin_lead_time_ms: u64,
     pub gas_limit: u64,
     pub base_fee_multiplier: f64,
+    #[serde(default)]
     pub max_priority_fee_per_gas: u64,
     #[serde(alias = "core_id", default = "default_primary_core")]
     pub primary_core_id: usize,
