@@ -251,6 +251,15 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
 
     let cfg = config::Config::load(config_path)?;
 
+    // 0. Pin coordinator thread to Core 0 (or distinct from primary/fallback worker cores)
+    // to eliminate Core Starvation / OS thread migration during the hot trigger window
+    let coord_core = if cfg.timing.primary_core_id == 0 || cfg.timing.fallback_core_id == 0 {
+        3
+    } else {
+        0
+    };
+    transport::execution::pin_thread_to_core(coord_core);
+
     // 1. Lock memory pages to prevent swap/page faults
     transport::execution::lock_process_memory();
 
@@ -543,6 +552,72 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     }
     println!("✨ Channels verified and clear by T - 3s (zero socket traffic until fire trigger)");
 
+    // Pre-spawn Warm Worker Threads on Cold Path (T - 3s)
+    let payload_arc: Arc<[u8]> = Arc::from(prepared_tx.http_payload.into_boxed_slice());
+    let payload_primary = Arc::clone(&payload_arc);
+    let core_primary = cfg.timing.primary_core_id;
+    let core_fallback = cfg.timing.fallback_core_id;
+
+    let armed = Arc::new(transport::execution::AlignedAtomicBool::new(false));
+    let trigger = Arc::new(transport::execution::AlignedAtomicBool::new(false));
+
+    let (tx_primary, rx_primary) = tokio::sync::oneshot::channel();
+    let (tx_fallback, rx_fallback) = tokio::sync::oneshot::channel();
+
+    let armed_pri = Arc::clone(&armed);
+    let trigger_pri = Arc::clone(&trigger);
+
+    std::thread::Builder::new()
+        .name("hft-worker-primary".into())
+        .spawn(move || {
+            transport::execution::pin_thread_to_core(core_primary);
+            // Cold path wait until arming phase (T - spin_lead_time_ms)
+            while !armed_pri.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Hot spin-wait on 64-byte aligned atomic flag (zero vDSO / clock overhead)
+            while !trigger_pri.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let res = transport::execution::fast_write_and_flush(
+                &mut primary_stream,
+                &payload_primary,
+                Duration::from_millis(500),
+            );
+            let _ = tx_primary.send((primary_stream, res));
+        })
+        .map_err(|e| anyhow::anyhow!("Failed to spawn warm primary firing OS thread: {e}"))?;
+    println!("  🔥 Primary OS worker thread warm & pinned to CPU core {core_primary} (awaiting trigger)");
+
+    let fallback_spawned = if let Some(mut fallback_s) = fallback_stream {
+        let armed_fb = Arc::clone(&armed);
+        let trigger_fb = Arc::clone(&trigger);
+        let payload_fb = Arc::clone(&payload_arc);
+
+        std::thread::Builder::new()
+            .name("hft-worker-fallback".into())
+            .spawn(move || {
+                transport::execution::pin_thread_to_core(core_fallback);
+                while !armed_fb.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                while !trigger_fb.load(std::sync::atomic::Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                let res = transport::execution::fast_write_and_flush(
+                    &mut fallback_s,
+                    &payload_fb,
+                    Duration::from_millis(500),
+                );
+                let _ = tx_fallback.send((fallback_s, res));
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to spawn warm fallback firing OS thread: {e}"))?;
+        println!("  🔥 Fallback OS worker thread warm & pinned to CPU core {core_fallback} (awaiting trigger)");
+        true
+    } else {
+        false
+    };
+
     let target_unix_ns = ((target_ts as i64 * 1_000_000_000) + (submission_offset_ms * 1_000_000)) as u64;
     let now_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
     let wait_ns = target_unix_ns.saturating_sub(now_unix_ns);
@@ -557,79 +632,44 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     );
 
     let spin_lead_ns = (cfg.timing.spin_lead_time_ms as u64) * 1_000_000;
-    if target_unix_ns > now_unix_ns + spin_lead_ns {
-        let coarse_sleep = Duration::from_nanos(target_unix_ns - now_unix_ns - spin_lead_ns);
-        println!("  Sleeping coarsely for {:?} before dedicated core spin-wait...", coarse_sleep);
+    // Arm workers 100ms before spin-lead to guarantee they wake up from sleep(1ms) well before trigger
+    let arm_lead_ns = spin_lead_ns + 100_000_000;
+
+    if target_unix_ns > now_unix_ns + arm_lead_ns {
+        let coarse_sleep = Duration::from_nanos(target_unix_ns - now_unix_ns - arm_lead_ns);
+        println!("  Sleeping coarsely for {:?} before arming worker cores...", coarse_sleep);
         tokio::time::sleep(coarse_sleep).await;
     }
-
-    let now_before_spin = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let submission_instant_opt = if target_unix_ns > now_before_spin {
-        Some(Instant::now() + Duration::from_nanos(target_unix_ns - now_before_spin))
-    } else {
-        None
-    };
 
     // =========================================================================
     // STAGE 1: TRANSPORT SUBMISSION (PARALLEL DUAL-FIRE ENGINE)
     // =========================================================================
-    println!("\n🚀 [STAGE 1/5] FIRING TRANSACTION VIA PARALLEL DUAL-FIRE OS THREADS...");
-    let payload_primary = prepared_tx.http_payload.clone();
-    let payload_fallback = prepared_tx.http_payload.clone();
-    let core_primary = cfg.timing.primary_core_id;
-    let core_fallback = cfg.timing.fallback_core_id;
+    println!("\n🚀 [STAGE 1/5] ARMING WORKERS & FIRING TRANSACTION VIA ATOMIC TRIGGER...");
+    // 1. Arm worker threads early: guarantees wake-up from sleep(1ms) and hot spin entry
+    armed.store(true, std::sync::atomic::Ordering::Release);
 
-    let (tx_primary, rx_primary) = tokio::sync::oneshot::channel();
-    let (tx_fallback, rx_fallback) = tokio::sync::oneshot::channel();
+    // 2. Coarse sleep the remaining window until spin_lead_ns before target
+    let now_after_arm = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    if target_unix_ns > now_after_arm + spin_lead_ns {
+        let pre_spin_sleep = Duration::from_nanos(target_unix_ns - now_after_arm - spin_lead_ns);
+        tokio::time::sleep(pre_spin_sleep).await;
+    }
 
-    std::thread::Builder::new()
-        .name("hft-fire-primary".into())
-        .spawn(move || {
-            transport::execution::pin_thread_to_core(core_primary);
-            if let Some(target_inst) = submission_instant_opt {
-                println!(
-                    "  🔥 Primary OS thread spinning on CPU core {}...",
-                    core_primary
-                );
-                while Instant::now() < target_inst {
-                    std::hint::spin_loop();
-                }
-            }
-            let res = transport::execution::fast_write_and_flush(
-                &mut primary_stream,
-                &payload_primary,
-                Duration::from_millis(500),
-            );
-            let _ = tx_primary.send((primary_stream, res));
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to spawn primary firing OS thread: {e}"))?;
+    // Crucial HFT fix: Tokio work-stealing scheduler can resume the task on an arbitrary thread.
+    // Explicitly pin the active thread to coord_core (Core 0) right before the hot spin-loop.
+    transport::execution::pin_thread_to_core(coord_core);
 
-    let fallback_spawned = if let Some(mut fallback_s) = fallback_stream {
-        std::thread::Builder::new()
-            .name("hft-fire-fallback".into())
-            .spawn(move || {
-                transport::execution::pin_thread_to_core(core_fallback);
-                if let Some(target_inst) = submission_instant_opt {
-                    println!(
-                        "  🔥 Fallback OS thread spinning on CPU core {}...",
-                        core_fallback
-                    );
-                    while Instant::now() < target_inst {
-                        std::hint::spin_loop();
-                    }
-                }
-                let res = transport::execution::fast_write_and_flush(
-                    &mut fallback_s,
-                    &payload_fallback,
-                    Duration::from_millis(500),
-                );
-                let _ = tx_fallback.send((fallback_s, res));
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to spawn fallback firing OS thread: {e}"))?;
-        true
-    } else {
-        false
-    };
+    // 3. Precision spin-wait on target instant (coordinator on Core 0)
+    let now_before_spin = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    if target_unix_ns > now_before_spin {
+        let target_inst = Instant::now() + Duration::from_nanos(target_unix_ns - now_before_spin);
+        while Instant::now() < target_inst {
+            std::hint::spin_loop();
+        }
+    }
+
+    // 4. ZERO-COST TRIGGER: flips 64-byte aligned atomic line; pre-warmed workers fire in 15-30 ns!
+    trigger.store(true, std::sync::atomic::Ordering::Release);
 
     let (mut primary_stream, primary_res) = rx_primary
         .await

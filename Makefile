@@ -20,7 +20,7 @@ CAPTURE_FILE   ?= captured_feed.jsonl
 RUSTFLAGS      ?= -C target-cpu=native
 
 .DEFAULT_GOAL  := help
-.PHONY: help build release test check verify-l1 benchmark benchmark-all stream probe-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile clean
+.PHONY: help build release setcap test check verify-l1 benchmark benchmark-all stream probe-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile clean
 
 help:
 	@echo ""
@@ -29,7 +29,8 @@ help:
 	@echo "=============================================================================="
 	@echo " Build & Verification:"
 	@echo "   make build              - Compile release binary with 'target-cpu=native' optimizations"
-	@echo "   make test               - Run all 15 unit tests (crypto, timing, boundary, etc.)"
+	@echo "   make setcap             - Grant Linux capabilities (CAP_NET_ADMIN, CAP_SYS_NICE, CAP_IPC_LOCK)"
+	@echo "   make test               - Run all unit tests (crypto, timing, boundary, etc.)"
 	@echo "   make check              - Fast syntax and type checking via cargo check"
 	@echo "   make clean              - Remove build artifacts and temporary files"
 	@echo ""
@@ -61,6 +62,10 @@ build release:
 	@echo "🔨 Building release binary with host CPU optimization (RUSTFLAGS='$(RUSTFLAGS)')..."
 	RUSTFLAGS="$(RUSTFLAGS)" cargo build --release
 	@echo "✅ Build complete: $(BINARY)"
+
+setcap: $(BINARY)
+	@echo "🛡️ Setting Linux capabilities (CAP_NET_ADMIN, CAP_SYS_NICE, CAP_IPC_LOCK)..."
+	sudo setcap cap_net_admin,cap_sys_nice,cap_ipc_lock+ep $(BINARY)
 
 test:
 	@echo "🧪 Running unit test suite..."

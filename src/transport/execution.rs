@@ -35,6 +35,22 @@ pub fn lock_process_memory() {
 }
 
 pub fn pin_thread_to_core(core_id: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(core_id, &mut set);
+        let ret = libc::sched_setaffinity(
+            0,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &set,
+        );
+        if ret == 0 {
+            tracing::info!("Thread pinned to CPU core {} via sched_setaffinity", core_id);
+            return true;
+        }
+        tracing::warn!("sched_setaffinity failed with errno {}", *libc::__errno_location());
+    }
+
     let core_ids = core_affinity::get_core_ids().unwrap_or_default();
     if let Some(core) = core_ids.into_iter().find(|c| c.id == core_id) {
         let success = core_affinity::set_for_current(core);
@@ -50,7 +66,37 @@ pub fn pin_thread_to_core(core_id: usize) -> bool {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 64-byte cache-line padded atomic boolean to eliminate False Sharing between producer and consumers.
+#[repr(align(64))]
+pub struct AlignedAtomicBool {
+    pub value: AtomicBool,
+    _pad: [u8; 63],
+}
+
+impl AlignedAtomicBool {
+    pub const fn new(val: bool) -> Self {
+        Self {
+            value: AtomicBool::new(val),
+            _pad: [0; 63],
+        }
+    }
+
+    #[inline(always)]
+    pub fn load(&self, order: Ordering) -> bool {
+        self.value.load(order)
+    }
+
+    #[inline(always)]
+    pub fn store(&self, val: bool, order: Ordering) {
+        self.value.store(val, order);
+    }
+}
+
 /// Unrolled non-blocking write & flush loop on pre-warmed TLS stream with bounded timeout.
+/// Deadline checks are throttled to every 512 iterations to eliminate vDSO clock query overhead on hot spin.
+#[inline(always)]
 pub fn fast_write_and_flush(
     stream: &mut TlsStream<TcpStream>,
     payload: &[u8],
@@ -62,14 +108,17 @@ pub fn fast_write_and_flush(
 
     let write_start = Instant::now();
     let mut written = 0;
+    let mut loop_count: u32 = 0;
 
     while written < payload.len() {
-        if Instant::now() >= deadline {
+        if (loop_count & 511) == 0 && Instant::now() >= deadline {
             return Err(anyhow::anyhow!(
                 "fast_write timed out after {written}/{} bytes written (socket backpressure)",
                 payload.len()
             ));
         }
+        loop_count = loop_count.wrapping_add(1);
+
         match Pin::new(&mut *stream).poll_write(&mut cx, &payload[written..]) {
             Poll::Ready(Ok(0)) => {
                 return Err(anyhow::anyhow!("Socket closed by peer (0 bytes written)"));
@@ -87,7 +136,8 @@ pub fn fast_write_and_flush(
     }
     let write_complete = Instant::now();
 
-    while Instant::now() < deadline {
+    loop_count = 0;
+    loop {
         match Pin::new(&mut *stream).poll_flush(&mut cx) {
             Poll::Ready(Ok(())) => break,
             Poll::Ready(Err(e)) => return Err(anyhow::anyhow!("Flush failed: {e}")),
@@ -95,9 +145,10 @@ pub fn fast_write_and_flush(
                 std::hint::spin_loop();
             }
         }
-    }
-    if Instant::now() >= deadline {
-        return Err(anyhow::anyhow!("fast_flush timed out waiting for socket flush"));
+        if (loop_count & 511) == 0 && Instant::now() >= deadline {
+            return Err(anyhow::anyhow!("fast_flush timed out waiting for socket flush"));
+        }
+        loop_count = loop_count.wrapping_add(1);
     }
     let flush_complete = Instant::now();
 

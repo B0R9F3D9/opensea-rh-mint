@@ -29,26 +29,44 @@ pub async fn connect_low_latency_tcp(addr: SocketAddr) -> anyhow::Result<TcpStre
     sock.set_nodelay(true)?;
 
     // Aggressive keepalive: probe every 1 second
-    #[allow(unused_mut)]
-    let mut keepalive = socket2::TcpKeepalive::new()
+    let keepalive = socket2::TcpKeepalive::new()
         .with_time(std::time::Duration::from_secs(1))
         .with_interval(std::time::Duration::from_secs(1));
     #[cfg(target_os = "linux")]
-    {
-        keepalive = keepalive.with_retries(3);
-    }
+    let keepalive = keepalive.with_retries(3);
     let _ = sock.set_tcp_keepalive(&keepalive);
 
     #[cfg(target_os = "linux")]
     unsafe {
         use std::os::fd::AsRawFd;
+        let fd = tcp_stream.as_raw_fd();
         let val: libc::c_int = 1;
         libc::setsockopt(
-            tcp_stream.as_raw_fd(),
+            fd,
             libc::IPPROTO_TCP,
             libc::TCP_QUICKACK,
             &val as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+
+        // Busy poll socket in microseconds (50 us polling network queue by NIC/kernel)
+        let busy_poll_us: libc::c_int = 50;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            &busy_poll_us as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+
+        // Minimize buffering of unsent data to reduce latency
+        let notsent_lowat: libc::c_uint = 16384;
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NOTSENT_LOWAT,
+            &notsent_lowat as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
         );
     }
 
