@@ -68,6 +68,9 @@ sudo ./scripts/setup_aws_hft.sh
 # Сборка бинарника с оптимизацией под микроархитектуру хоста:
 make build
 
+# Назначение Linux capabilities для SO_BUSY_POLL, mlockall и RT-привязки ядер (только на Linux):
+make setcap
+
 # Или запуск тестов:
 make test
 
@@ -209,7 +212,7 @@ CPU NODE SOCKET CORE L1d:L1i:L2:L3
 
 ---
 
-### Шаг 1: Проверка целостности и unit-тесты (`make test` & `make build`)
+### Шаг 1: Проверка целостности и unit-тесты (`make test`, `make build`, `make setcap`)
 
 Убедитесь, что криптографический движок, наносекундный планировщик, упаковка calldata и классификатор границ функционируют безошибочно:
 ```bash
@@ -217,7 +220,7 @@ make test
 ```
 **Ожидаемый результат:**
 ```text
-running 15 tests
+running 16 tests
 test calibrate::tests::test_classify_boundary_delayed_next_second ... ok
 test calibrate::tests::test_classify_boundary_exact ... ok
 test calibrate::tests::test_classify_boundary_intra_second_late ... ok
@@ -233,13 +236,20 @@ test transport::feed_decoder::tests::test_verified_message_signature_recovery ..
 test transport::response::tests::test_parse_chunked_http_response ... ok
 test transport::response::tests::test_parse_complete_http_response ... ok
 test transport::response::tests::test_parse_partial_http_response ... ok
+test transport::response::tests::test_parse_json_rpc_outcome_success_and_error ... ok
 
-test result: ok. 15 passed; 0 failed; 0 ignored; finished in 0.01s
+test result: ok. 16 passed; 0 failed; 0 ignored; finished in 0.01s
 ```
 
 Сборка оптимизированного релизного бинарника с инструкциями под текущий CPU:
 ```bash
 make build
+```
+
+Назначение Linux capabilities для включения `SO_BUSY_POLL` (опрос сетевой карты без прерываний), прав на привязку ядер реального времени и `mlockall` без запуска от root:
+```bash
+make setcap
+# Эквивалент: sudo setcap cap_net_admin,cap_sys_nice,cap_ipc_lock+ep ./target/release/robinhood-mint-bot
 ```
 
 ---
@@ -407,9 +417,9 @@ make run
 7. **Безопасный прогрев на $T - 4$с**: отправка легковесного зонда `eth_sendRawTransaction("0x00")` и гарантированный дренаж ответа до $T - 3$с (оставляет сокеты прогретыми и свободными от мусора перед решающим броском).
 8. Подключение долгоживущей сессии `FeedSession` и предварительная регистрация подписки на ожидаемый хэш транзакции.
 9. Пассивный сон до начала окна $T - \text{spin\_lead\_time\_ms}$.
-10. **Параллельный Dual-Fire запуск**: порождение двух независимых OS-потоков `hft-fire-primary` (на `primary_core_id`) и `hft-fire-fallback` (на `fallback_core_id`).
-11. **Наносекундный spin-wait**: оба потока независимо крутятся на изолированных физических ядрах до наносекундной метки $T_{\text{target\_ns}} + S^*_{\text{ns}}$ и синхронно выталкивают транзакцию в сокеты через разные аппаратные очереди сетевой карты AWS ENA (XPS).
-12. **Отказоустойчивый дренаж (Stage 2)**: бот мгновенно считывает подтверждение (HTTP 200) с Primary-сокета, а в случае непредвиденного сетевого сбоя на Primary бесшовно считывает результат из Fallback-сокета.
+10. **Прогретый Dual-Fire пул воркеров**: предварительный спавн двух OS-потоков `hft-worker-primary` (на `primary_core_id`) и `hft-worker-fallback` (на `fallback_core_id`) на $T - 3$с, жестко привязанных к ядрам через `sched_setaffinity`.
+11. **Атомарный спуск курка (Zero-Cost Trigger)**: двухфазный Arming ($T - 130$мс) $\to$ Hot Spin ($T - 30$мс) $\to$ атомарный триггер за ~15–30 нс на 64-байтном барьере `AlignedAtomicBool` с гарантированной изоляцией координатора на Core 0.
+12. **Отказоустойчивый параллельный дренаж (Stage 2)**: параллельное вычитывание ответов с обоих сокетов через `tokio::join!`, мягкая обработка безвредных дубликатов (`nonce too low: tx: N state: N+1` / `already known`) и продолжение пайплайна при успехе любого сокета.
 13. Проводятся все 5 стадий сквозной верификации и отрисовывается ASCII-дашборд ончейн-результата.
 
 ---
@@ -421,7 +431,8 @@ make run
 | Цель Make | Прямая команда бинарника | Описание | Основные параметры |
 |---|---|---|---|
 | `make build` | `cargo build --release` | Сборка бинарника с `target-cpu=native` | `RUSTFLAGS="..."` |
-| `make test` | `cargo test` | Прогон всех 15 unit-тестов | — |
+| `make setcap` | `sudo setcap cap_net_admin,cap_sys_nice,cap_ipc_lock+ep $(BINARY)` | Назначение Linux capabilities (`CAP_NET_ADMIN`, `CAP_SYS_NICE`, `CAP_IPC_LOCK`) | — |
+| `make test` | `cargo test` | Прогон всех 16 unit-тестов | — |
 | `make verify-l1` | `robinhood-mint-bot verify-l1` | Проверка авторизации секвенсора на L1 | `CONFIG=config.toml` |
 | `make benchmark` | `robinhood-mint-bot benchmark` | Многопутевой бенчмарк Envoy Ingress | `SAMPLES=5000` |
 | `make stream` | `robinhood-mint-bot calibrate stream` | Пассивный анализ ритма фида и кадэнса | `SAMPLES=5000` |
