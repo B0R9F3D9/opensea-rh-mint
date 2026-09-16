@@ -312,7 +312,7 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
                     println!("  Artifact Random Seed:    {}", calib.random_seed);
                     println!("  Ingress Route:           {}", calib.resolved_ingress_ip);
                     println!(
-                        "  Optimal Offset (S*):     {:+>4} ms",
+                        "  Optimal Offset (S*):     {:>+4} ms",
                         calib.optimal_offset_ms
                     );
                     println!(
@@ -361,7 +361,7 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     println!("🎯 TARGET LAUNCH PARAMETERS:");
     println!("  Target Timestamp:        {target_ts}");
     println!(
-        "  Submission Offset (S*):  {:+>4} ms (Source: {calibration_source})",
+        "  Submission Offset (S*):  {:>+4} ms (Source: {calibration_source})",
         submission_offset_ms
     );
     println!(
@@ -863,7 +863,7 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     println!(
         "║ Submission Offset (S*)     │ {:<47} ║",
         format!(
-            "{:+>4} ms (src: {})",
+            "{:>+4} ms (src: {})",
             submission_offset_ms,
             if calib_samples > 0 {
                 format!("calib P(r0)={:.0}%", calib_p_rank0 * 100.0)
