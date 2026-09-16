@@ -641,17 +641,26 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         None
     };
 
-    let (active_stream, write_start, write_complete, flush_complete) = if let Ok((ws, wc, fc)) = primary_res {
-        (&mut primary_stream, ws, wc, fc)
-    } else if let Some((ref mut fb_stream, Ok((ws, wc, fc)))) = fallback_tuple {
-        println!("  ⚠️ Primary write failed, seamlessly draining response from Fallback stream...");
-        (fb_stream, ws, wc, fc)
-    } else {
-        anyhow::bail!("Both Primary and Fallback writes failed!");
+    let (write_start, write_dur, flush_dur) = match (&primary_res, &fallback_tuple) {
+        (Ok((ws1, wc1, fc1)), Some((_, Ok((ws2, wc2, fc2))))) => {
+            let ws = (*ws1).min(*ws2);
+            let wd = wc1.saturating_duration_since(*ws1).min(wc2.saturating_duration_since(*ws2));
+            let fd = fc1.saturating_duration_since(*wc1).min(fc2.saturating_duration_since(*wc2));
+            (ws, wd, fd)
+        }
+        (Ok((ws, wc, fc)), _) => (
+            *ws,
+            wc.saturating_duration_since(*ws),
+            fc.saturating_duration_since(*wc),
+        ),
+        (_, Some((_, Ok((ws, wc, fc))))) => (
+            *ws,
+            wc.saturating_duration_since(*ws),
+            fc.saturating_duration_since(*wc),
+        ),
+        _ => anyhow::bail!("Both Primary and Fallback socket writes failed!"),
     };
 
-    let write_dur = write_complete.saturating_duration_since(write_start);
-    let flush_dur = flush_complete.saturating_duration_since(write_complete);
     println!(
         "  ✅ [Stage 1 Complete] Dispatched in parallel (write: {:?}, flush: {:?})",
         write_dur, flush_dur
@@ -661,13 +670,107 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     // STAGE 2: JSON-RPC RECEIPT
     // =========================================================================
     println!("\n📨 [STAGE 2/5] DRAINING SEQUENCER JSON-RPC RESPONSE...");
-    let http_resp =
-        transport::execution::drain_http_response(active_stream, Duration::from_secs(5))
-            .await?;
-    println!("  HTTP Status: {}", http_resp.status_code);
+    let primary_write_ok = primary_res.is_ok();
+    let fallback_write_ok = fallback_tuple.as_ref().map_or(false, |(_, r)| r.is_ok());
 
-    let parsed_hash: String = transport::response::parse_json_rpc_result(&http_resp.body)?;
-    println!("  ✅ [Stage 2 Complete] Sequencer Accepted Tx Hash: {parsed_hash}");
+    let primary_drain_fut = async {
+        if primary_write_ok {
+            transport::execution::drain_http_response(&mut primary_stream, Duration::from_secs(5)).await.ok()
+        } else {
+            None
+        }
+    };
+
+    let fallback_drain_fut = async {
+        if fallback_write_ok {
+            if let Some((ref mut fb_stream, _)) = fallback_tuple {
+                transport::execution::drain_http_response(fb_stream, Duration::from_secs(5)).await.ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let (primary_http_resp, fallback_http_resp) = tokio::join!(primary_drain_fut, fallback_drain_fut);
+
+    let primary_outcome = primary_http_resp.as_ref().and_then(|resp| {
+        transport::response::parse_json_rpc_outcome::<String>(&resp.body).ok()
+    });
+    let fallback_outcome = fallback_http_resp.as_ref().and_then(|resp| {
+        transport::response::parse_json_rpc_outcome::<String>(&resp.body).ok()
+    });
+
+    let mut accepted_hash = None;
+    let mut accepted_http_status = 200u16;
+
+    // Check if Primary succeeded
+    if let Some(transport::response::JsonRpcOutcome::Success(ref hash)) = primary_outcome {
+        accepted_hash = Some(hash.clone());
+        if let Some(ref resp) = primary_http_resp {
+            accepted_http_status = resp.status_code;
+        }
+        println!("  ✅ Primary Ingress: Accepted Tx Hash: {hash} (HTTP {accepted_http_status})");
+    }
+
+    // Check if Fallback succeeded
+    if let Some(transport::response::JsonRpcOutcome::Success(ref hash)) = fallback_outcome {
+        if accepted_hash.is_none() {
+            accepted_hash = Some(hash.clone());
+            if let Some(ref resp) = fallback_http_resp {
+                accepted_http_status = resp.status_code;
+            }
+            println!("  ✅ Fallback Ingress: Accepted Tx Hash: {hash} (HTTP {accepted_http_status})");
+        } else {
+            println!("  ✅ Fallback Ingress: Also Accepted Tx Hash: {hash}");
+        }
+    }
+
+    // Inspect secondary errors / duplicate notices
+    if accepted_hash.is_some() {
+        if let Some(transport::response::JsonRpcOutcome::Error(ref err)) = primary_outcome {
+            println!("  ℹ️ Primary Ingress duplicate notice: {} (harmless; sibling accepted)", err.message);
+        }
+        if let Some(transport::response::JsonRpcOutcome::Error(ref err)) = fallback_outcome {
+            println!("  ℹ️ Fallback Ingress duplicate notice: {} (harmless; sibling accepted)", err.message);
+        }
+    } else {
+        // Neither returned Success! Check for benign duplicate / nonce advance
+        let pri_err = primary_outcome.as_ref().and_then(|o| match o {
+            transport::response::JsonRpcOutcome::Error(e) => Some(e),
+            _ => None,
+        });
+        let fb_err = fallback_outcome.as_ref().and_then(|o| match o {
+            transport::response::JsonRpcOutcome::Error(e) => Some(e),
+            _ => None,
+        });
+
+        if let Some(err) = pri_err.filter(|e| transport::response::is_benign_duplicate_error(e, nonce)) {
+            println!("  ℹ️ Primary Ingress reported nonce advance: {} (harmless duplicate)", err.message);
+            accepted_hash = Some(prepared_tx.tx_hash.clone());
+        } else if let Some(err) = fb_err.filter(|e| transport::response::is_benign_duplicate_error(e, nonce)) {
+            println!("  ℹ️ Fallback Ingress reported nonce advance: {} (harmless duplicate)", err.message);
+            accepted_hash = Some(prepared_tx.tx_hash.clone());
+        } else {
+            // Real fatal errors on all streams
+            let mut err_msgs = Vec::new();
+            if let Some(transport::response::JsonRpcOutcome::Error(e)) = primary_outcome {
+                err_msgs.push(format!("Primary: {}", e.message));
+            } else if primary_http_resp.is_none() && primary_write_ok {
+                err_msgs.push("Primary: Timed out waiting for response".to_string());
+            }
+            if let Some(transport::response::JsonRpcOutcome::Error(e)) = fallback_outcome {
+                err_msgs.push(format!("Fallback: {}", e.message));
+            } else if fallback_http_resp.is_none() && fallback_write_ok {
+                err_msgs.push("Fallback: Timed out waiting for response".to_string());
+            }
+            anyhow::bail!("Sequencer rejected transaction on all ingress routes: {}", err_msgs.join(" | "));
+        }
+    }
+
+    let parsed_hash = accepted_hash.unwrap_or_else(|| prepared_tx.tx_hash.clone());
+    println!("  ✅ [Stage 2 Complete] Sequencer Ingress Verified Tx Hash: {parsed_hash}");
 
     // =========================================================================
     // STAGE 3: SEQUENCED (FEED OBSERVATION & FIFO RANKING)
@@ -880,7 +983,7 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         "║ Stage 2 (Sequencer Ingress)│ {:<47} ║",
         format!(
             "HTTP {} (Accepted in {:?})",
-            http_resp.status_code,
+            accepted_http_status,
             write_start.elapsed()
         )
     );

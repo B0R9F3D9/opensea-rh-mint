@@ -16,11 +16,17 @@ pub struct JsonRpcResponse<T> {
     pub error: Option<JsonRpcError>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcError {
     pub code: i64,
     pub message: String,
     pub data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub enum JsonRpcOutcome<T> {
+    Success(T),
+    Error(JsonRpcError),
 }
 
 #[derive(Debug, Default)]
@@ -163,6 +169,48 @@ impl ResponseParser {
     }
 }
 
+pub fn parse_json_rpc_outcome<T: for<'de> Deserialize<'de>>(
+    body: &[u8],
+) -> anyhow::Result<JsonRpcOutcome<T>> {
+    let resp: JsonRpcResponse<T> = serde_json::from_slice(body).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to parse JSON-RPC response: {e}. Raw: {}",
+            String::from_utf8_lossy(body)
+        )
+    })?;
+
+    if let Some(err) = resp.error {
+        return Ok(JsonRpcOutcome::Error(err));
+    }
+
+    if let Some(res) = resp.result {
+        return Ok(JsonRpcOutcome::Success(res));
+    }
+
+    Err(anyhow::anyhow!("JSON-RPC response contained neither result nor error"))
+}
+
+pub fn is_benign_duplicate_error(err: &JsonRpcError, tx_nonce: u64) -> bool {
+    let msg = err.message.to_ascii_lowercase();
+    if msg.contains("already known")
+        || msg.contains("known transaction")
+        || msg.contains("transaction already in pool")
+        || msg.contains("tx already in mempool")
+    {
+        return true;
+    }
+    if msg.contains("nonce too low") {
+        let expected_needle = format!("tx: {tx_nonce} state: {}", tx_nonce + 1);
+        if msg.contains(&expected_needle) {
+            return true;
+        }
+        if msg.contains(&format!("tx: {tx_nonce}")) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse_json_rpc_result<T: for<'de> Deserialize<'de>>(
     body: &[u8],
 ) -> anyhow::Result<T> {
@@ -227,5 +275,24 @@ mod tests {
         let resp = parser.try_parse().unwrap().expect("Should be complete");
         assert_eq!(resp.status_code, 200);
         assert_eq!(resp.body, b"hello world");
+    }
+
+    #[test]
+    fn test_parse_json_rpc_outcome_success_and_error() {
+        let ok_body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xabc123\"}";
+        match parse_json_rpc_outcome::<String>(ok_body).unwrap() {
+            JsonRpcOutcome::Success(s) => assert_eq!(s, "0xabc123"),
+            JsonRpcOutcome::Error(_) => panic!("Expected success"),
+        }
+
+        let err_body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"nonce too low: address 0xd1d9, tx: 420 state: 421\"}}";
+        match parse_json_rpc_outcome::<String>(err_body).unwrap() {
+            JsonRpcOutcome::Success(_) => panic!("Expected error"),
+            JsonRpcOutcome::Error(err) => {
+                assert_eq!(err.code, -32000);
+                assert!(is_benign_duplicate_error(&err, 420));
+                assert!(!is_benign_duplicate_error(&err, 421));
+            }
+        }
     }
 }
