@@ -96,6 +96,7 @@ echo "[+] Auto-update services and timers permanently masked."
 echo "[+] 2. Updating OS Package Repository & Base System..."
 if command -v apt-get &>/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
+  export NEEDRESTART_MODE=a
   apt-get update -y
   apt-get upgrade -y
 
@@ -110,6 +111,8 @@ if command -v apt-get &>/dev/null; then
     cmake \
     pkg-config \
     libssl-dev \
+    libcap2-bin \
+    rsync \
     git \
     curl \
     wget \
@@ -142,6 +145,8 @@ elif command -v dnf &>/dev/null || command -v yum &>/dev/null; then
     cmake \
     pkgconf \
     openssl-devel \
+    libcap \
+    rsync \
     git \
     curl \
     wget \

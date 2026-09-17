@@ -20,7 +20,7 @@ CAPTURE_FILE   ?= captured_feed.jsonl
 RUSTFLAGS      ?= -C target-cpu=native
 
 .DEFAULT_GOAL  := help
-.PHONY: help build release setcap test check verify-l1 benchmark benchmark-all stream probe-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile clean
+.PHONY: help build release setcap test check verify-l1 benchmark benchmark-all stream probe-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile deploy clean
 
 help:
 	@echo ""
@@ -32,6 +32,7 @@ help:
 	@echo "   make setcap             - Grant Linux capabilities (CAP_NET_ADMIN, CAP_SYS_NICE, CAP_IPC_LOCK)"
 	@echo "   make test               - Run all unit tests (crypto, timing, boundary, etc.)"
 	@echo "   make check              - Fast syntax and type checking via cargo check"
+	@echo "   make deploy HOST=...    - Rapid deployment to AWS EC2 (files sync, OS setup, native build)"
 	@echo "   make clean              - Remove build artifacts and temporary files"
 	@echo ""
 	@echo " 10-Step Operational Workflow:"
@@ -122,6 +123,11 @@ verify-feed: $(BINARY)
 reconcile: $(BINARY)
 	@echo "🔍 Reconciling $(CAPTURE_FILE) against RPC blocks..."
 	$(BINARY) reconcile -i $(CAPTURE_FILE)
+
+# Rapid AWS EC2 Deployment
+deploy:
+	@chmod +x scripts/deploy.sh
+	@./scripts/deploy.sh $(if $(HOST),-h $(HOST),) $(if $(KEY),-i $(KEY),) $(if $(USER),-u $(USER),) $(if $(PORT),-p $(PORT),) $(if $(DIR),-d $(DIR),) $(if $(filter false 0,$(SSH)),--no-ssh,)
 
 clean:
 	@echo "🧹 Cleaning build artifacts and logs..."
