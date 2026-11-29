@@ -9,21 +9,15 @@ use alloy::rpc::types::TransactionRequest;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
-pub struct ReconResult {
+pub(crate) struct ReconResult {
     pub mint_price: U256,
     pub start_time: u64,
-    pub end_time: u64,
-    pub max_per_wallet: u16,
-    pub restrict_fee_recipients: bool,
-    pub allowed_fee_recipients: Vec<Address>,
-    pub wallet_address: Address,
-    pub wallet_balance: U256,
     pub current_nft_balance: U256,
     pub gas_price_per_arb_gas_total: U256,
     pub safe_fee_recipient: Address,
 }
 
-pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
+pub(crate) async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
     println!("\n🔍 EXECUTING PRE-FLIGHT RECONNAISSANCE");
     println!("  RPC Node:        {}", config.network.read_rpc_url);
     println!("  SeaDrop:         {}", config.drop.seadrop_address);
@@ -33,14 +27,12 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
     let provider = ProviderBuilder::new().connect_http(rpc_url);
 
     // 1. Resolve Wallet Address
-    let (wallet_address, is_template) = match create_signer(&config.wallet.private_key) {
-        Ok(s) => (s.address(), false),
-        Err(_) => {
-            let dummy = create_signer(
-                "0x0000000000000000000000000000000000000000000000000000000000000001",
-            )?;
-            (dummy.address(), true)
-        }
+    let (wallet_address, is_template) = if let Ok(s) = create_signer(&config.wallet.private_key) {
+        (s.address(), false)
+    } else {
+        let dummy =
+            create_signer("0x0000000000000000000000000000000000000000000000000000000000000001")?;
+        (dummy.address(), true)
     };
     if is_template {
         println!(
@@ -74,7 +66,7 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
         start_time_u64.saturating_sub(now_sec),
         start_time_u64.saturating_sub(now_sec) / 60
     );
-    println!("  End Time:                {}", end_time_u64);
+    println!("  End Time:                {end_time_u64}");
     println!("  Max Per Wallet:          {}", pd.maxTotalMintableByWallet);
     println!("  Restrict Fee Recipients: {}", pd.restrictFeeRecipients);
 
@@ -88,23 +80,11 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
         println!("    [{i}] {r}");
     }
 
-    let mut safe_fee_recipient = config.drop.fee_recipient;
-    if pd.restrictFeeRecipients {
-        let is_allowed = allowed_recipients.contains(&config.drop.fee_recipient);
-        if !is_allowed {
-            if let Some(&first) = allowed_recipients.first() {
-                println!(
-                    "  ⚠️ WARNING: Configured fee recipient {} NOT in allowed list! Auto-defending: using allowed recipient {}",
-                    config.drop.fee_recipient, first
-                );
-                safe_fee_recipient = first;
-            } else {
-                return Err(anyhow::anyhow!(
-                    "restrictFeeRecipients is true but allowedFeeRecipients is empty!"
-                ));
-            }
-        }
-    }
+    let safe_fee_recipient = pick_fee_recipient(
+        config.drop.fee_recipient,
+        pd.restrictFeeRecipients,
+        &allowed_recipients,
+    )?;
 
     // 4. Query Existing NFT Balance
     let erc721_contract = IERC721::new(config.drop.nft_contract, &provider);
@@ -113,7 +93,7 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
         .call()
         .await
         .unwrap_or(U256::ZERO);
-    println!("  Current NFT Balance:     {}", current_nft_balance);
+    println!("  Current NFT Balance:     {current_nft_balance}");
 
     // 5. Query ArbGasInfo Prices
     let arb_gas_info = IArbGasInfo::new(ARB_GAS_INFO_ADDRESS, &provider);
@@ -127,17 +107,112 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
         "  perL1CalldataByte:       {} wei",
         gas_prices.perL1CalldataByte
     );
-    println!("  perArbGasTotal (Base):   {} wei", base_fee);
+    println!("  perArbGasTotal (Base):   {base_fee} wei");
     println!(
         "  Effective Max Fee/Gas:   {} wei (multiplier: {})",
         max_fee_per_gas, config.timing.base_fee_multiplier
     );
 
-    // 6. Accurate Wallet Balance Check using max_fee_per_gas
-    let balance = provider.get_balance(wallet_address).await?;
     let required_mint_val = mint_price_u256 * U256::from(config.drop.quantity);
+    print_balance_check(
+        &provider,
+        wallet_address,
+        config,
+        required_mint_val,
+        max_fee_per_gas,
+    )
+    .await?;
+
+    simulate_mint(
+        &provider,
+        config,
+        wallet_address,
+        safe_fee_recipient,
+        required_mint_val,
+        start_time_u64,
+        now_sec,
+    )
+    .await;
+
+    println!("--------------------------------------------------------\n");
+
+    Ok(ReconResult {
+        mint_price: mint_price_u256,
+        start_time: start_time_u64,
+        current_nft_balance,
+        gas_price_per_arb_gas_total: gas_prices.perArbGasTotal,
+        safe_fee_recipient,
+    })
+}
+
+/// Defends against a fee recipient that the drop would reject.
+fn pick_fee_recipient(
+    configured: Address,
+    restrict: bool,
+    allowed: &[Address],
+) -> anyhow::Result<Address> {
+    if !restrict || allowed.contains(&configured) {
+        return Ok(configured);
+    }
+    let Some(&first) = allowed.first() else {
+        anyhow::bail!("restrictFeeRecipients is true but allowedFeeRecipients is empty!");
+    };
+    println!(
+        "  ⚠️ WARNING: Configured fee recipient {configured} NOT in allowed list! Auto-defending: using allowed recipient {first}"
+    );
+    Ok(first)
+}
+
+/// Pre-flight `eth_call`; a revert before `startTime` is expected and benign.
+#[allow(clippy::too_many_arguments)]
+async fn simulate_mint(
+    provider: &impl Provider,
+    config: &Config,
+    wallet_address: Address,
+    safe_fee_recipient: Address,
+    value: U256,
+    start_time: u64,
+    now_sec: u64,
+) {
+    println!("\n🧪 SIMULATING TRANSACTION VIA ETH_CALL:");
+    let calldata = encode_mint_public_calldata(
+        config.drop.nft_contract,
+        safe_fee_recipient,
+        Address::ZERO,
+        config.drop.quantity,
+    );
+    let tx_req = TransactionRequest::default()
+        .from(wallet_address)
+        .to(config.drop.seadrop_address)
+        .input(calldata.into())
+        .value(value);
+
+    match provider.call(tx_req).await {
+        Ok(_) => {
+            println!(
+                "  ✅ eth_call simulation succeeded! Contract accepted call with zero revert."
+            );
+        }
+        Err(e) if now_sec < start_time => {
+            println!(
+                "  ℹ️ Simulation reverted as expected because drop has not started yet (startTime={start_time}): {e}"
+            );
+        }
+        Err(e) => println!("  ⚠️ Simulation reverted: {e}"),
+    }
+}
+
+/// Reports whether the wallet can pay for mint + gas at the effective max fee.
+async fn print_balance_check(
+    provider: &impl Provider,
+    wallet: Address,
+    config: &Config,
+    mint_value: U256,
+    max_fee_per_gas: u128,
+) -> anyhow::Result<()> {
+    let balance = provider.get_balance(wallet).await?;
     let estimated_gas_cost = U256::from(config.timing.gas_limit) * U256::from(max_fee_per_gas);
-    let total_required = required_mint_val + estimated_gas_cost;
+    let total_required = mint_value + estimated_gas_cost;
 
     println!("\n💰 WALLET BALANCE CHECK:");
     println!(
@@ -150,7 +225,6 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
         total_required,
         alloy::primitives::utils::format_ether(total_required)
     );
-
     if balance < total_required {
         println!(
             "  ❌ INSUFFICIENT FUNDS: Wallet needs at least {} ETH",
@@ -162,51 +236,5 @@ pub async fn run_recon(config: &Config) -> anyhow::Result<ReconResult> {
             config.drop.quantity
         );
     }
-
-    // 7. Pre-flight Simulation via eth_call
-    println!("\n🧪 SIMULATING TRANSACTION VIA ETH_CALL:");
-    let calldata = encode_mint_public_calldata(
-        config.drop.nft_contract,
-        safe_fee_recipient,
-        Address::ZERO,
-        config.drop.quantity,
-    );
-
-    let tx_req = TransactionRequest::default()
-        .from(wallet_address)
-        .to(config.drop.seadrop_address)
-        .input(calldata.into())
-        .value(required_mint_val);
-
-    match provider.call(tx_req).await {
-        Ok(_) => {
-            println!("  ✅ eth_call simulation succeeded! Contract accepted call with zero revert.")
-        }
-        Err(e) => {
-            if now_sec < start_time_u64 {
-                println!(
-                    "  ℹ️ Simulation reverted as expected because drop has not started yet (startTime={}): {e}",
-                    start_time_u64
-                );
-            } else {
-                println!("  ⚠️ Simulation reverted: {e}");
-            }
-        }
-    }
-
-    println!("--------------------------------------------------------\n");
-
-    Ok(ReconResult {
-        mint_price: mint_price_u256,
-        start_time: start_time_u64,
-        end_time: end_time_u64,
-        max_per_wallet: pd.maxTotalMintableByWallet,
-        restrict_fee_recipients: pd.restrictFeeRecipients,
-        allowed_fee_recipients: allowed_recipients,
-        wallet_address,
-        wallet_balance: balance,
-        current_nft_balance,
-        gas_price_per_arb_gas_total: gas_prices.perArbGasTotal,
-        safe_fee_recipient,
-    })
+    Ok(())
 }

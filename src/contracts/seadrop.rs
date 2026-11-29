@@ -45,12 +45,12 @@ sol! {
     }
 }
 
-pub const ARB_GAS_INFO_ADDRESS: Address = Address::new([
+pub(crate) const ARB_GAS_INFO_ADDRESS: Address = Address::new([
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x6c,
 ]);
 
-pub fn encode_mint_public_calldata(
+pub(crate) fn encode_mint_public_calldata(
     nft_contract: Address,
     fee_recipient: Address,
     minter: Address,
@@ -66,7 +66,7 @@ pub fn encode_mint_public_calldata(
 }
 
 /// Parses receipt logs for ERC-721 Transfer(from=address(0), to=minter, tokenId) events.
-pub fn parse_mint_transfers(
+pub(crate) fn parse_mint_transfers(
     logs: &[alloy::rpc::types::Log],
     nft_contract: Address,
     minter: Address,

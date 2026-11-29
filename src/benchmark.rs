@@ -1,32 +1,23 @@
-use crate::transport::execution::drain_http_response;
-use crate::transport::socket::{connect_low_latency_tcp, create_tls_config, resolve_domain_ips};
+use crate::transport::{Endpoint, Ingress};
 use hdrhistogram::Histogram;
 use rustls_pki_types::ServerName;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio_rustls::TlsConnector;
 
 #[derive(Debug, Clone)]
-pub struct BenchmarkStats {
-    pub target_label: String,
-    pub target_addr: SocketAddr,
-    pub dns_duration: Duration,
-    pub tcp_connect_duration: Duration,
-    pub tls_handshake_duration: Duration,
-    pub total_samples: u64,
-    pub p50_us: u64,
-    pub p90_us: u64,
-    pub p95_us: u64,
-    pub p99_us: u64,
-    pub p999_us: u64,
-    pub min_us: u64,
-    pub max_us: u64,
-    pub mean_us: f64,
-    pub stddev_us: f64,
+pub(crate) struct BenchmarkStats {
+    pub(crate) target_label: String,
+    pub(crate) target_addr: SocketAddr,
+    pub(crate) p50_us: u64,
+    pub(crate) p90_us: u64,
+    pub(crate) p99_us: u64,
+    pub(crate) min_us: u64,
+    pub(crate) stddev_us: f64,
 }
 
-pub async fn benchmark_single_target(
+pub(crate) async fn benchmark_single_target(
     domain: &str,
     target_addr: SocketAddr,
     samples: u32,
@@ -40,26 +31,21 @@ pub async fn benchmark_single_target(
 
     // 1. TCP Connect
     let tcp_start = Instant::now();
-    let tcp_stream = connect_low_latency_tcp(target_addr).await?;
+    let tcp_stream = Endpoint::tcp(target_addr).await?;
     let tcp_duration = tcp_start.elapsed();
-    println!(
-        "    [1/3] TCP Connected with TCP_NODELAY in {:?}",
-        tcp_duration
-    );
+    println!("    [1/3] TCP Connected with TCP_NODELAY in {tcp_duration:?}");
 
     // 2. TLS Handshake with ALPN http/1.1
-    let tls_config = create_tls_config()?;
+    let tls_config = Endpoint::tls_config()?;
     let connector = TlsConnector::from(tls_config);
     let server_name = ServerName::try_from(domain.to_string())
         .map_err(|e| anyhow::anyhow!("Invalid server name: {e}"))?;
 
     let tls_start = Instant::now();
-    let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
+    let tls_stream = connector.connect(server_name, tcp_stream).await?;
     let tls_duration = tls_start.elapsed();
-    println!(
-        "    [2/3] TLS 1.3 Handshake (ALPN http/1.1) in {:?}",
-        tls_duration
-    );
+    let mut ingress = Ingress::from_stream(tls_stream);
+    println!("    [2/3] TLS 1.3 Handshake (ALPN http/1.1) in {tls_duration:?}");
 
     // 3. Warm POST Round-Trips over persistent Keep-Alive connection
     println!("    [3/3] Executing {samples} warm HTTP POST round-trips...");
@@ -72,7 +58,7 @@ pub async fn benchmark_single_target(
          Connection: keep-alive\r\n\
          \r\n\
          {custom_probe}",
-        crate::transport::socket::BROWSER_USER_AGENT,
+        crate::signer::BROWSER_USER_AGENT,
         custom_probe.len()
     )
     .into_bytes();
@@ -82,19 +68,20 @@ pub async fn benchmark_single_target(
 
     // Warm-up sample (not recorded in stats)
     let warm_start = Instant::now();
-    tls_stream.write_all(&http_req).await?;
-    tls_stream.flush().await?;
-    let warm_resp = drain_http_response(&mut tls_stream, Duration::from_millis(800)).await;
+    ingress.send_classic(&http_req, Duration::from_millis(800))?;
+    let warm_resp = ingress
+        .receive(Duration::from_millis(800))
+        .await
+        .map(|reply| reply.response);
     let warm_elapsed = warm_start.elapsed();
 
     match warm_resp {
         Ok(_) => {
             if warm_elapsed > Duration::from_millis(300) {
                 println!(
-                    "    ⚠️ Warm-up took {:?} (>300ms). Route is too slow for HFT, skipping target.",
-                    warm_elapsed
+                    "    ⚠️ Warm-up took {warm_elapsed:?} (>300ms). Route is too slow for HFT, skipping target."
                 );
-                anyhow::bail!("Route latency too high ({:?})", warm_elapsed);
+                anyhow::bail!("Route latency too high ({warm_elapsed:?})");
             }
         }
         Err(e) => {
@@ -107,12 +94,11 @@ pub async fn benchmark_single_target(
 
     for i in 1..=samples {
         let sample_start = Instant::now();
-        tls_stream.write_all(&http_req).await?;
-        tls_stream.flush().await?;
+        ingress.send_classic(&http_req, Duration::from_millis(600))?;
 
         // 600ms fast timeout per sample: HFT paths taking >600ms are non-viable
-        let resp = match drain_http_response(&mut tls_stream, Duration::from_millis(600)).await {
-            Ok(r) => r,
+        let resp = match ingress.receive(Duration::from_millis(600)).await {
+            Ok(reply) => reply.response,
             Err(e) => {
                 consecutive_slow += 1;
                 tracing::warn!("Timeout/error on sample {i}: {e}");
@@ -151,7 +137,6 @@ pub async fn benchmark_single_target(
 
         if i % 50 == 0 || i == samples {
             print!("\r      Progress: {i}/{samples} samples completed...");
-            use std::io::Write;
             let _ = std::io::stdout().flush();
         }
     }
@@ -164,23 +149,15 @@ pub async fn benchmark_single_target(
     Ok(BenchmarkStats {
         target_label: format!("{label} ({target_addr})"),
         target_addr,
-        dns_duration: Duration::ZERO,
-        tcp_connect_duration: tcp_duration,
-        tls_handshake_duration: tls_duration,
-        total_samples: hist.len(),
         p50_us: hist.value_at_quantile(0.50),
         p90_us: hist.value_at_quantile(0.90),
-        p95_us: hist.value_at_quantile(0.95),
         p99_us: hist.value_at_quantile(0.99),
-        p999_us: hist.value_at_quantile(0.999),
         min_us: hist.min(),
-        max_us: hist.max(),
-        mean_us: hist.mean(),
         stddev_us: hist.stdev(),
     })
 }
 
-pub async fn run_multi_route_benchmark(
+pub(crate) async fn run_multi_route_benchmark(
     sequencer_domain: &str,
     sequencer_port: u16,
     samples_per_route: u32,
@@ -197,7 +174,7 @@ pub async fn run_multi_route_benchmark(
 
     // 1. Resolve all Sequencer Ingress IPs
     let dns_start = Instant::now();
-    let sequencer_ips = resolve_domain_ips(sequencer_domain, sequencer_port).await?;
+    let sequencer_ips = Endpoint::resolve_all(sequencer_domain, sequencer_port).await?;
     let dns_dur = dns_start.elapsed();
 
     println!(
@@ -222,8 +199,7 @@ pub async fn run_multi_route_benchmark(
             "/",
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x00\"]}",
         ).await {
-            Ok(mut stats) => {
-                stats.dns_duration = dns_dur;
+            Ok(stats) => {
                 all_stats.push(stats);
             }
             Err(e) => {
@@ -245,7 +221,7 @@ pub async fn run_multi_route_benchmark(
         };
 
         println!("\n  🌐 Benchmarking Provider RPC: {rpc_url_str}");
-        match resolve_domain_ips(host, port).await {
+        match Endpoint::resolve_all(host, port).await {
             Ok(rpc_ips) => {
                 println!(
                     "  DNS resolved {} IPv4 IP(s) for Provider RPC {host}:",
@@ -278,25 +254,16 @@ pub async fn run_multi_route_benchmark(
         }
     }
 
-    if !all_stats.is_empty() {
+    if all_stats.is_empty() {
+        println!("⚠️ No targets succeeded benchmark.");
+    } else {
         print_comparative_table(&all_stats);
         print_ingress_recommendation(&all_stats);
-    } else {
-        println!("⚠️ No targets succeeded benchmark.");
     }
     Ok(all_stats)
 }
 
-pub async fn run_warm_ingress_benchmark(
-    sequencer_domain: &str,
-    sequencer_port: u16,
-    samples: u32,
-) -> anyhow::Result<()> {
-    run_multi_route_benchmark(sequencer_domain, sequencer_port, samples, None).await?;
-    Ok(())
-}
-
-pub fn print_ingress_recommendation(stats_list: &[BenchmarkStats]) {
+pub(crate) fn print_ingress_recommendation(stats_list: &[BenchmarkStats]) {
     let mut ingress: Vec<&BenchmarkStats> = stats_list
         .iter()
         .filter(|s| s.target_label.starts_with("Sequencer Ingress"))
@@ -315,37 +282,34 @@ pub fn print_ingress_recommendation(stats_list: &[BenchmarkStats]) {
         best.p99_us as f64 / 1000.0
     );
 
-    match ingress
+    if let Some(second) = ingress
         .iter()
         .skip(1)
         .find(|s| s.target_addr != best.target_addr)
     {
-        Some(second) => {
+        println!(
+            "  [network] fallback_ingress_ip = \"{}\"   # p50 {:.3}ms / p99 {:.3}ms",
+            second.target_addr,
+            second.p50_us as f64 / 1000.0,
+            second.p99_us as f64 / 1000.0
+        );
+        if second.p50_us.saturating_sub(best.p50_us) < 200 {
             println!(
-                "  [network] fallback_ingress_ip = \"{}\"   # p50 {:.3}ms / p99 {:.3}ms",
-                second.target_addr,
-                second.p50_us as f64 / 1000.0,
-                second.p99_us as f64 / 1000.0
-            );
-            if second.p50_us.saturating_sub(best.p50_us) < 200 {
-                println!(
-                    "  ⚠️ Both routes are within 0.2ms at p50 — they may share the same Envoy/AZ. Benchmark from each physical AZ ID before trusting the split."
-                );
-            }
-        }
-        None => {
-            println!(
-                "  [network] fallback_ingress_ip = \"\"   # only one distinct ingress IP resolved"
-            );
-            println!(
-                "  ⚠️ Dual-Fire cannot be split. Resolve additional IPs or deploy in the AZ that owns the fastest one."
+                "  ⚠️ Both routes are within 0.2ms at p50 — they may share the same Envoy/AZ. Benchmark from each physical AZ ID before trusting the split."
             );
         }
+    } else {
+        println!(
+            "  [network] fallback_ingress_ip = \"\"   # only one distinct ingress IP resolved"
+        );
+        println!(
+            "  ⚠️ Dual-Fire cannot be split. Resolve additional IPs or deploy in the AZ that owns the fastest one."
+        );
     }
     println!();
 }
 
-pub fn print_comparative_table(stats_list: &[BenchmarkStats]) {
+pub(crate) fn print_comparative_table(stats_list: &[BenchmarkStats]) {
     let col1_width = stats_list
         .iter()
         .map(|s| s.target_label.len())

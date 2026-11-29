@@ -1,14 +1,16 @@
-use rustls::ProtocolVersion;
-use std::io::Write;
-use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![allow(clippy::inline_always)] // bounded spin loops: inlining is the point
+
+//! The pre-encrypted single-record representation and its structural checks.
+//!
+//! The encryption itself lives on [`super::ingress::Ingress::preencrypt`], so
+//! the only thing this module owns is the byte layout invariant.
 
 /// A fully encrypted TLS 1.3 application-data record, ready to be pushed to the
 /// socket with a single `send()` syscall at fire time.
 #[derive(Debug, Clone)]
-pub struct PreparedRecord {
-    pub bytes: Vec<u8>,
-    pub plaintext_len: usize,
+pub(crate) struct PreparedRecord {
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl PreparedRecord {
@@ -18,95 +20,34 @@ impl PreparedRecord {
     /// record, so the server cannot decrypt anything until the very last byte
     /// arrives. Sending `prefix` early only warms the kernel receive buffer and
     /// the Envoy HTTP parser; it does not leak the request.
-    pub fn split_last_byte(&self) -> (&[u8], &[u8]) {
+    pub(crate) fn split_last_byte(&self) -> (&[u8], &[u8]) {
         let split = self.bytes.len().saturating_sub(1);
         self.bytes.split_at(split)
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 }
 
 /// Maximum plaintext that fits one TLS 1.3 record without fragmentation.
 /// A larger payload would be split by rustls into multiple records, which the
 /// single-record pre-staging splitter cannot handle.
-pub const MAX_SINGLE_RECORD_PLAINTEXT: usize = 16_000;
+pub(crate) const MAX_SINGLE_RECORD_PLAINTEXT: usize = 16_000;
 
 /// Result of cold-path pre-encryption.
 #[derive(Debug)]
-pub enum PreEncryptOutcome {
+pub(crate) enum PreEncryptOutcome {
     /// One TLS 1.3 application-data record, ready for a raw send.
     Ready(PreparedRecord),
     /// Nothing was written and the stream is clean: use the classic
-    /// `fast_write_and_flush` path (TLS 1.2, pending control frame, oversize).
+    /// `send_classic` path (TLS 1.2, pending control frame, oversize).
     Fallback(&'static str),
     /// `rustls` may already have advanced its sequence number; this stream must
     /// not be used again.
     Poisoned(anyhow::Error),
 }
 
-/// Encrypts `payload` into a single TLS 1.3 application-data record on the cold
-/// path, so the hot path performs zero crypto and zero allocation.
-///
-/// Only errors *after* `conn.writer().write_all()` are reported as `Poisoned`.
-/// Every precondition failure leaves the TLS state untouched and returns
-/// `Fallback`, so the caller may still use the classic state-machine path.
-pub fn preencrypt_request(stream: &mut TlsStream<TcpStream>, payload: &[u8]) -> PreEncryptOutcome {
-    let (_, conn) = stream.get_mut();
-
-    if payload.len() > MAX_SINGLE_RECORD_PLAINTEXT {
-        return PreEncryptOutcome::Fallback(
-            "payload exceeds the single-record pre-encryption limit",
-        );
-    }
-    if conn.is_handshaking() {
-        return PreEncryptOutcome::Fallback("TLS handshake still in progress");
-    }
-    if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
-        return PreEncryptOutcome::Fallback("negotiated protocol is not TLS 1.3");
-    }
-    // Control frames (KeyUpdate, alerts) would be interleaved with the payload
-    // record. Fall back to the state machine, which sequences them correctly.
-    if conn.wants_write() {
-        return PreEncryptOutcome::Fallback("pending outbound TLS control frame");
-    }
-
-    if let Err(e) = conn.writer().write_all(payload) {
-        return PreEncryptOutcome::Poisoned(anyhow::anyhow!(
-            "TLS plaintext buffering failed (stream poisoned): {e}"
-        ));
-    }
-
-    let mut bytes = Vec::with_capacity(payload.len() + 64);
-    while conn.wants_write() {
-        if let Err(e) = conn.write_tls(&mut bytes) {
-            return PreEncryptOutcome::Poisoned(anyhow::anyhow!(
-                "TLS record encryption failed (stream poisoned): {e}"
-            ));
-        }
-    }
-
-    if let Err(e) = validate_single_record(&bytes, payload.len()) {
-        return PreEncryptOutcome::Poisoned(e);
-    }
-
-    PreEncryptOutcome::Ready(PreparedRecord {
-        bytes,
-        plaintext_len: payload.len(),
-    })
-}
-
 /// Asserts the buffer is exactly one TLS 1.3 application-data record whose
 /// advertised length matches the buffer, and whose ciphertext length matches
 /// `plaintext + inner_content_type + AEAD tag`.
-fn validate_single_record(bytes: &[u8], plaintext_len: usize) -> anyhow::Result<()> {
+pub(super) fn validate_single_record(bytes: &[u8], plaintext_len: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
         bytes.len() >= 5,
         "pre-encrypted TLS buffer is shorter than a record header"
@@ -166,7 +107,6 @@ mod tests {
     fn split_keeps_every_byte() {
         let record = PreparedRecord {
             bytes: vec![1, 2, 3, 4, 5],
-            plaintext_len: 1,
         };
         let (prefix, last) = record.split_last_byte();
         assert_eq!(prefix, &[1, 2, 3, 4]);

@@ -1,0 +1,12 @@
+# ============================================================================
+# Clippy thresholds for a low-latency, allocation-averse codebase.
+# `allow-*-in-tests` keeps production code strict while tests stay readable.
+# ============================================================================
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = false
+
+too-many-lines-threshold = 120
+too-many-arguments-threshold = 6
+cognitive-complexity-threshold = 25

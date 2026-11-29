@@ -23,7 +23,7 @@ CAPTURE_FILE   ?= captured_feed.jsonl
 RUSTFLAGS      ?= -C target-cpu=native
 
 .DEFAULT_GOAL  := help
-.PHONY: help build release setcap test check verify-l1 benchmark benchmark-all stream probe-smoke prestage prestage-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile deploy clean
+.PHONY: help build release setcap test check fmt lint verify verify-l1 benchmark benchmark-all az-map kernel-isolation stream probe-smoke prestage prestage-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile deploy clean
 
 help:
 	@echo ""
@@ -35,6 +35,9 @@ help:
 	@echo "   make setcap             - Grant Linux capabilities (CAP_NET_ADMIN, CAP_SYS_NICE, CAP_IPC_LOCK)"
 	@echo "   make test               - Run all unit tests (crypto, timing, boundary, etc.)"
 	@echo "   make check              - Fast syntax and type checking via cargo check"
+	@echo "   make fmt                - Format the tree with rustfmt"
+	@echo "   make lint               - Quality gate: fmt --check + clippy -D warnings"
+	@echo "   make verify             - lint + test + deslop-please architectural lints"
 	@echo "   make deploy HOST=...    - Rapid deployment to AWS EC2 (files sync, OS setup, native build)"
 	@echo "   make clean              - Remove build artifacts and temporary files"
 	@echo ""
@@ -78,6 +81,19 @@ setcap: $(BINARY)
 test:
 	@echo "🧪 Running unit test suite..."
 	cargo test
+
+fmt:
+	@echo "🎨 Formatting the tree (rustfmt)..."
+	cargo fmt --all
+
+lint:
+	@echo "🔎 Format check + clippy gate (-D warnings)..."
+	cargo fmt --all -- --check
+	cargo clippy --all-targets --all-features -- -D warnings
+
+verify: lint test
+	@echo "🏛️ Architectural lints (deslop-please)..."
+	@if command -v deslop-please >/dev/null 2>&1; then deslop-please; else echo "deslop-please not installed — skipping"; fi
 
 check:
 	@echo "🔍 Checking codebase..."

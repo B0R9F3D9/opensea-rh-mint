@@ -7,60 +7,61 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::time::Instant;
 
-pub const FEED_PREFIX: &[u8] = b"Arbitrum Nitro Feed:";
-pub const MAINNET_CHAIN_ID: u64 = 4663;
-pub const L2_BATCH: u8 = 3;
-pub const L2_SIGNED_TX: u8 = 4;
-pub const MAX_BATCH_DEPTH: usize = 16;
+pub(crate) const FEED_PREFIX: &[u8] = b"Arbitrum Nitro Feed:";
+#[cfg(test)]
+pub(crate) const MAINNET_CHAIN_ID: u64 = 4663;
+pub(crate) const L2_BATCH: u8 = 3;
+pub(crate) const L2_SIGNED_TX: u8 = 4;
+pub(crate) const MAX_BATCH_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BroadcastMessage {
-    pub version: Option<u32>,
-    pub messages: Option<Vec<BroadcastFeedMessage>>,
+pub(super) struct BroadcastMessage {
+    pub(super) version: Option<u32>,
+    pub(super) messages: Option<Vec<BroadcastFeedMessage>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BroadcastFeedMessage {
+pub(super) struct BroadcastFeedMessage {
     #[serde(rename = "sequenceNumber")]
-    pub sequence_number: u64,
+    pub(super) sequence_number: u64,
     #[serde(rename = "blockHash")]
-    pub block_hash: Option<String>,
+    pub(super) block_hash: Option<String>,
     #[serde(rename = "blockMetadata")]
-    pub block_metadata: Option<String>,
+    pub(super) block_metadata: Option<String>,
     #[serde(rename = "signatureV2")]
-    pub signature_v2: Option<serde_json::Value>,
-    pub message: MessageEnvelope,
+    pub(super) signature_v2: Option<serde_json::Value>,
+    pub(super) message: MessageEnvelope,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct MessageEnvelope {
-    pub message: InnerMessage,
+pub(super) struct MessageEnvelope {
+    pub(super) message: InnerMessage,
     #[serde(rename = "delayedMessagesRead")]
-    pub delayed_messages_read: Option<u64>,
+    pub(super) delayed_messages_read: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct InnerMessage {
-    pub header: MessageHeader,
+pub(super) struct InnerMessage {
+    pub(super) header: MessageHeader,
     #[serde(rename = "l2Msg")]
-    pub l2_msg: Option<String>,
+    pub(super) l2_msg: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct MessageHeader {
-    pub kind: u8,
-    pub sender: Option<String>,
+pub(super) struct MessageHeader {
+    pub(super) kind: u8,
+    pub(super) sender: Option<String>,
     #[serde(rename = "blockNumber")]
-    pub block_number: Option<u64>,
-    pub timestamp: Option<u64>,
+    pub(super) block_number: Option<u64>,
+    pub(super) timestamp: Option<u64>,
     #[serde(rename = "requestId")]
-    pub request_id: Option<String>,
+    pub(super) request_id: Option<String>,
     #[serde(rename = "baseFeeL1")]
-    pub base_fee_l1: Option<u128>,
+    pub(super) base_fee_l1: Option<u128>,
 }
 
 #[derive(Debug, Clone)]
-pub struct DecodedFeedBlock {
+pub(crate) struct DecodedFeedBlock {
     pub sequence_number: u64,
     pub block_number: u64,
     pub block_hash: String,
@@ -74,7 +75,108 @@ pub struct DecodedFeedBlock {
     pub observed_unix_ns: u64,
 }
 
-/// Computes minimal big-endian bytes (Go's big.Int.Bytes(): no leading zeroes, empty for zero).
+/// One signed message inside a broadcast frame, as seen by the feed tools.
+#[derive(Debug, Clone)]
+pub(crate) struct FrameMessage {
+    pub sequence_number: u64,
+    pub has_signature: bool,
+    /// `Some` only when a signature was present and recovered successfully.
+    pub recovered_signer: Option<Address>,
+    /// Recovery failure, if any.
+    pub error: Option<String>,
+    /// L2 payload decode failure (the signature check still ran).
+    pub decode_error: Option<String>,
+}
+
+/// Everything the offline feed tools need from one raw broadcast frame:
+/// per-message signature state plus the decoded L2 blocks.
+#[derive(Debug)]
+pub(crate) struct FrameReport {
+    pub messages: Vec<FrameMessage>,
+    pub blocks: Vec<DecodedFeedBlock>,
+    /// Number of messages whose `l2Msg` failed to decode.
+    pub decode_errors: usize,
+}
+
+/// Stateless decoder/verifier for raw `Arbitrum Nitro Feed` frames.
+#[derive(Debug)]
+pub(crate) struct FeedCodec;
+
+impl FeedCodec {
+    /// Parses one frame, recovers every `signatureV2` signer and decodes the L2
+    /// messages.
+    ///
+    /// Signature verification always runs, even when the L2 payload is corrupt:
+    /// a bad `l2Msg` must never hide an invalid signer. Only a malformed frame
+    /// JSON is a hard error.
+    pub(crate) fn inspect(
+        payload: &serde_json::Value,
+        chain_id: u64,
+    ) -> anyhow::Result<FrameReport> {
+        let broadcast: BroadcastMessage = serde_json::from_value(payload.clone())
+            .map_err(|e| anyhow::anyhow!("Failed to parse BroadcastMessage JSON: {e}"))?;
+
+        let mut messages = Vec::new();
+        let mut blocks = Vec::new();
+        let mut decode_errors = 0usize;
+
+        for feed_msg in broadcast.messages.iter().flatten() {
+            let has_signature = feed_msg.signature_v2.is_some();
+            let (recovered_signer, error) = if has_signature {
+                match recover_signer(feed_msg, chain_id) {
+                    Ok(address) => (Some(address), None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
+            } else {
+                (None, None)
+            };
+
+            let header = &feed_msg.message.message.header;
+            let mut tx_hashes = Vec::new();
+            let mut decode_error = None;
+            if let Some(ref l2_raw) = feed_msg.message.message.l2_msg {
+                match decode_base64_or_hex(l2_raw)
+                    .and_then(|l2_bytes| decode_l2_message(&l2_bytes, 0))
+                {
+                    Ok(txs) => tx_hashes = txs,
+                    Err(e) => {
+                        decode_errors += 1;
+                        decode_error = Some(e.to_string());
+                    }
+                }
+            }
+
+            let decoded_ok = decode_error.is_none();
+            messages.push(FrameMessage {
+                sequence_number: feed_msg.sequence_number,
+                has_signature,
+                recovered_signer,
+                error,
+                decode_error,
+            });
+            if decoded_ok {
+                blocks.push(DecodedFeedBlock {
+                    sequence_number: feed_msg.sequence_number,
+                    block_number: header.block_number.unwrap_or(0),
+                    block_hash: feed_msg.block_hash.clone().unwrap_or_default(),
+                    timestamp: header.timestamp.unwrap_or(0),
+                    delayed_messages_read: feed_msg.message.delayed_messages_read.unwrap_or(0),
+                    transactions: tx_hashes,
+                    observed_at: Instant::now(),
+                    observed_unix_ns: crate::runtime::unix_now_ns(),
+                });
+            }
+        }
+
+        Ok(FrameReport {
+            messages,
+            blocks,
+            decode_errors,
+        })
+    }
+}
+
+/// Computes minimal big-endian bytes (Go's `big.Int.Bytes()`: no leading zeroes, empty for zero).
 fn minimal_big_int_bytes(value: u128) -> Vec<u8> {
     if value == 0 {
         return Vec::new();
@@ -85,7 +187,7 @@ fn minimal_big_int_bytes(value: u128) -> Vec<u8> {
 }
 
 /// Constructs the exact preimage bytes hashed by the sequencer.
-pub fn signature_payload(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Result<Vec<u8>> {
+fn signature_payload(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(512);
     out.extend_from_slice(FEED_PREFIX);
     out.extend_from_slice(&chain_id.to_be_bytes());
@@ -125,11 +227,11 @@ pub fn signature_payload(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow:
         .as_deref()
         .unwrap_or("")
         .trim_start_matches("0x");
-    let sender_bytes = if !sender_hex.is_empty() {
+    let sender_bytes = if sender_hex.is_empty() {
+        Vec::new()
+    } else {
         hex::decode(sender_hex)
             .map_err(|e| anyhow::anyhow!("Invalid sender hex in feed header: {e}"))?
-    } else {
-        Vec::new()
     };
     out.extend_from_slice(&sender_bytes);
 
@@ -158,12 +260,15 @@ pub fn signature_payload(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow:
     Ok(out)
 }
 
-pub fn signature_hash(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Result<B256> {
+fn signature_hash(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Result<B256> {
     let payload = signature_payload(entry, chain_id)?;
     Ok(keccak256(&payload))
 }
 
-pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Result<Address> {
+pub(super) fn recover_signer(
+    entry: &BroadcastFeedMessage,
+    chain_id: u64,
+) -> anyhow::Result<Address> {
     let sig_value = entry
         .signature_v2
         .as_ref()
@@ -184,7 +289,10 @@ pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Re
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim_start_matches("0x");
-            let v_val = map.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            let v_val = map
+                .get("v")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u8;
 
             let mut bytes = Vec::with_capacity(65);
             let r = hex::decode(r_str)?;
@@ -229,7 +337,7 @@ pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Re
     Ok(Address::from_slice(&address_hash[12..32]))
 }
 
-pub fn decode_base64_or_hex(raw: &str) -> anyhow::Result<Vec<u8>> {
+pub(super) fn decode_base64_or_hex(raw: &str) -> anyhow::Result<Vec<u8>> {
     let trimmed = raw.trim();
     if let Some(hex_body) = trimmed.strip_prefix("0x") {
         return Ok(hex::decode(hex_body)?);
@@ -240,41 +348,7 @@ pub fn decode_base64_or_hex(raw: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("Failed base64 decode: {e}"))
 }
 
-pub fn parse_feed_frame(payload: &[u8]) -> anyhow::Result<Vec<DecodedFeedBlock>> {
-    let broadcast: BroadcastMessage = serde_json::from_slice(payload)
-        .map_err(|e| anyhow::anyhow!("Failed to parse BroadcastMessage JSON: {e}"))?;
-
-    let mut blocks = Vec::new();
-    let messages = match broadcast.messages {
-        Some(m) => m,
-        None => return Ok(blocks),
-    };
-
-    for feed_msg in messages {
-        let header = &feed_msg.message.message.header;
-        let mut tx_hashes = Vec::new();
-
-        if let Some(ref l2_raw) = feed_msg.message.message.l2_msg {
-            let l2_bytes = decode_base64_or_hex(l2_raw)?;
-            tx_hashes = decode_l2_message(&l2_bytes, 0)?;
-        }
-
-        blocks.push(DecodedFeedBlock {
-            sequence_number: feed_msg.sequence_number,
-            block_number: header.block_number.unwrap_or(0),
-            block_hash: feed_msg.block_hash.clone().unwrap_or_default(),
-            timestamp: header.timestamp.unwrap_or(0),
-            delayed_messages_read: feed_msg.message.delayed_messages_read.unwrap_or(0),
-            transactions: tx_hashes,
-            observed_at: Instant::now(),
-            observed_unix_ns: crate::transport::execution::unix_now_ns(),
-        });
-    }
-
-    Ok(blocks)
-}
-
-pub fn decode_l2_message(payload: &[u8], depth: usize) -> anyhow::Result<Vec<String>> {
+pub(super) fn decode_l2_message(payload: &[u8], depth: usize) -> anyhow::Result<Vec<String>> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
@@ -369,11 +443,16 @@ mod tests {
     #[test]
     fn test_verified_message_decoding() {
         let content = include_str!("../../tests/fixtures/verified_message.json");
-        let frame_json = format!("{{\"version\":1,\"messages\":[{}]}}", content);
+        let frame_json = format!("{{\"version\":1,\"messages\":[{content}]}}");
+        let frame: serde_json::Value =
+            serde_json::from_str(&frame_json).expect("Frame JSON should parse");
 
-        let blocks = parse_feed_frame(frame_json.as_bytes()).expect("Should parse frame");
+        let report = FeedCodec::inspect(&frame, MAINNET_CHAIN_ID).expect("Should parse frame");
+        assert_eq!(report.messages.len(), 1);
+        assert!(report.messages[0].recovered_signer.is_some());
+        let blocks = report.blocks;
         assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].sequence_number, 20842309);
+        assert_eq!(blocks[0].sequence_number, 20_842_309);
         assert_eq!(
             blocks[0].block_hash,
             "0x665fa5e651d0c66da7978cf5a07b751c71589472fa7b13508a36f9edf9ef3911"

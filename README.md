@@ -103,6 +103,12 @@ make setcap
 # Или запуск тестов:
 make test
 
+# Гейт качества: rustfmt --check + clippy -D warnings (все линты включены в Cargo.toml):
+make lint
+
+# Полный гейт: lint + test + архитектурные линты deslop-please:
+make verify
+
 # Просмотр интерактивного меню всех команд:
 make help
 ```
@@ -113,24 +119,32 @@ make help
 
 ```text
 .
-├── Cargo.toml                      # Манифест Rust и зависимости
+├── Cargo.toml                      # Манифест Rust, зависимости и жёсткие [lints.*]
+├── clippy.toml                     # Пороги clippy (120 строк, 6 аргументов) + исключения для тестов
+├── rustfmt.toml                    # Форматтер (edition 2024, width 100)
 ├── config.toml                     # Главный файл конфигурации бота
 ├── src/
-│   ├── main.rs                     # Точка входа CLI, оркестратор 5-стадийного запуска
+│   ├── main.rs                     # CLI (clap) и маршрутизация команд
+│   ├── runtime.rs                  # mlockall, pinning, SCHED_FIFO, часы, bounded spin, padded atomics
+│   ├── race/
+│   │   ├── mod.rs                  # Оркестратор: prepare → feed → ingress → dispatch
+│   │   ├── worker.rs               # Тёплый воркер на маршрут (владеет сокетом, сам таймится)
+│   │   └── stages.rs               # Стадии 2-5: JSON-RPC, feed, receipt, дашборд
 │   ├── config.rs                   # Парсинг и валидация конфигурации
 │   ├── recon.rs                    # Предполётная ончейн-разведка и симуляция
 │   ├── benchmark.rs                # Симметричный HTTP Keep-Alive бенчмарк маршрутов
-│   ├── calibrate.rs                # Пассивная и активная (RBD) калибровка задержек
-│   ├── signer.rs                   # Нуль-копийная сборка и подпись EIP-1559 транзакций
+│   ├── calibrate/                  # Калибровка: boundary, artifact, probe, prestage, stream, feed_tools
+│   ├── signer.rs                   # Сборка и подпись EIP-1559 транзакций
 │   ├── contracts/
 │   │   ├── seadrop.rs              # ABI SeaDrop, ERC-721, ArbGasInfo (0x6c)
 │   │   └── l1.rs                   # ABI Ethereum L1 SequencerInbox
-│   └── transport/
-│       ├── socket.rs               # Настройка TCP_NODELAY, 128KB буферов, Rustls TLS 1.3
-│       ├── response.rs             # Потоковый парсер HTTP/1.1 (Content-Length и Chunked)
-│       ├── execution.rs            # Монотонный спин-лок, таймауты записи, mlockall
-│       ├── feed_decoder.rs         # Декодер Arbitrum Nitro BroadcastMessage и ecrecover
-│       └── feed_session.rs         # Долгоживущая сессия Sequencer Feed с авто-реконнектом
+│   └── transport/                  # Глубокий модуль: Endpoint, Ingress, FeedSession, PhaseTracker
+│       ├── ingress.rs              # DNS/TLS, TCP-тюнинг, preencrypt, raw send, drain
+│       ├── prepared_tls.rs         # PreparedRecord и валидация одной TLS 1.3 записи
+│       ├── phase.rs                # Оценка фазы блочных часов (левый край B_last<T)
+│       ├── feed_decoder.rs         # Декод Nitro-фреймов и ecrecover
+│       ├── feed_session.rs         # Долгоживущая сессия фида с авто-реконнектом
+│       └── response.rs             # HTTP/1.1 парсер и JSON-RPC хелперы
 └── tests/
     └── fixtures/
         └── verified_message.json   # Подлинный эталонный фрейм Nitro Feed для тестов
@@ -527,7 +541,7 @@ sudo reboot
 |---|---|---|---|
 | `make build` | `cargo build --release` | Сборка бинарника с `target-cpu=native` | `RUSTFLAGS="..."` |
 | `make setcap` | `sudo setcap cap_net_admin,cap_sys_nice,cap_ipc_lock+ep $(BINARY)` | Назначение Linux capabilities (`CAP_NET_ADMIN`, `CAP_SYS_NICE`, `CAP_IPC_LOCK`) | — |
-| `make test` | `cargo test` | Прогон всех 34 unit-теста | — |
+| `make test` | `cargo test` | Прогон всех 36 unit-тестов | — |
 | `make verify-l1` | `robinhood-mint-bot verify-l1` | Проверка авторизации секвенсора на L1 | `CONFIG=config.toml` |
 | `make benchmark` | `robinhood-mint-bot benchmark` | Многопутевой бенчмарк Envoy Ingress + `RECOMMENDED` primary/fallback | `SAMPLES=5000` |
 | `make az-map` | `./scripts/map_az.sh describe` | Карта `ZoneName <-> ZoneId` (физические AZ) | `AWS_REGION=us-east-2` |

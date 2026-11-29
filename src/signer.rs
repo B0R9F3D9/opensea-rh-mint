@@ -6,13 +6,17 @@ use alloy::signers::local::PrivateKeySigner;
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
-pub struct PreparedTransaction {
+pub(crate) struct PreparedTransaction {
     pub tx_hash: String,
     pub raw_rlp: Vec<u8>,
     pub http_payload: Vec<u8>,
 }
 
-pub fn create_signer(private_key_hex: &str) -> anyhow::Result<PrivateKeySigner> {
+/// Browser User-Agent used on every HTTP request. Some AWS WAF rules reject
+/// the default rustls/reqwest fingerprints, so we present a Chrome UA.
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+pub(crate) fn create_signer(private_key_hex: &str) -> anyhow::Result<PrivateKeySigner> {
     let clean = private_key_hex.trim().trim_start_matches("0x");
     if clean.is_empty() || clean.chars().all(|c| c == '0') {
         return Err(anyhow::anyhow!(
@@ -24,7 +28,7 @@ pub fn create_signer(private_key_hex: &str) -> anyhow::Result<PrivateKeySigner> 
 }
 
 #[allow(clippy::too_many_arguments)] // a flat, typed transaction builder reads better than a params struct
-pub fn build_and_sign_eip1559_transaction(
+pub(crate) fn build_and_sign_eip1559_transaction(
     signer: &PrivateKeySigner,
     chain_id: u64,
     nonce: u64,
@@ -44,7 +48,7 @@ pub fn build_and_sign_eip1559_transaction(
         max_priority_fee_per_gas,
         to: TxKind::Call(to),
         value,
-        access_list: Default::default(),
+        access_list: alloy::eips::eip2930::AccessList::default(),
         input: Bytes::from(calldata),
     };
 
@@ -72,7 +76,7 @@ pub fn build_and_sign_eip1559_transaction(
          Connection: keep-alive\r\n\
          \r\n\
          {json_rpc}",
-        crate::transport::socket::BROWSER_USER_AGENT,
+        BROWSER_USER_AGENT,
         json_rpc.len()
     )
     .into_bytes();
@@ -84,7 +88,7 @@ pub fn build_and_sign_eip1559_transaction(
     })
 }
 
-pub fn format_raw_json_rpc_post(host_domain: &str, json_body: &str) -> Vec<u8> {
+pub(crate) fn format_raw_json_rpc_post(host_domain: &str, json_body: &str) -> Vec<u8> {
     format!(
         "POST / HTTP/1.1\r\n\
          Host: {host_domain}\r\n\
@@ -94,7 +98,7 @@ pub fn format_raw_json_rpc_post(host_domain: &str, json_body: &str) -> Vec<u8> {
          Connection: keep-alive\r\n\
          \r\n\
          {json_body}",
-        crate::transport::socket::BROWSER_USER_AGENT,
+        BROWSER_USER_AGENT,
         json_body.len()
     )
     .into_bytes()
@@ -116,7 +120,7 @@ mod tests {
             Address::ZERO,
             U256::ZERO,
             vec![1, 2, 3, 4],
-            300000,
+            300_000,
             100_000_000,
             20_000_000,
             "sequencer.mainnet.chain.robinhood.com",
@@ -125,7 +129,7 @@ mod tests {
 
         assert!(prepared.tx_hash.starts_with("0x"));
         assert_eq!(prepared.tx_hash.len(), 66);
-        assert!(!prepared.raw_rlp.is_empty());
+        assert_ne!(prepared.raw_rlp, [] as [u8; 0]);
 
         let wire_str = String::from_utf8(prepared.http_payload).unwrap();
         assert!(wire_str.contains("POST / HTTP/1.1"));

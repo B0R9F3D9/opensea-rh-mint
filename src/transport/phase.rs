@@ -1,3 +1,6 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![allow(clippy::inline_always)] // bounded spin loops: inlining is the point
+
 //! Closed-loop block-clock estimator for the Arbitrum Nitro sequencer feed.
 //!
 //! Nitro stamps each block with `uint64(time.Now().Unix())`, so 9-10 consecutive
@@ -46,7 +49,7 @@ const MAX_BRACKET_RATIO: f64 = 1.05; // intersection width must not exceed one p
 const MAX_FEED_LATENCY_NS: i128 = 2_000_000_000; // >2s skew/latency is unusable
 
 #[derive(Debug, Clone)]
-pub struct PhaseSample {
+pub(crate) struct PhaseSample {
     pub sequence_number: u64,
     pub timestamp: u64,
     pub observed_at: Instant,
@@ -54,7 +57,7 @@ pub struct PhaseSample {
 }
 
 impl PhaseSample {
-    pub fn from_block(block: &DecodedFeedBlock) -> Self {
+    pub(crate) fn from_block(block: &DecodedFeedBlock) -> Self {
         Self {
             sequence_number: block.sequence_number,
             timestamp: block.timestamp,
@@ -65,7 +68,7 @@ impl PhaseSample {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhaseInvalid {
+pub(crate) enum PhaseInvalid {
     NoSamples,
     StaleLastBlock,
     FutureLastBlock,
@@ -94,7 +97,7 @@ impl std::fmt::Display for PhaseInvalid {
 }
 
 #[derive(Debug, Clone)]
-pub struct PhaseEstimate {
+pub(crate) struct PhaseEstimate {
     pub valid: bool,
     pub invalid_reason: Option<PhaseInvalid>,
     pub period_ms: f64,
@@ -111,12 +114,11 @@ pub struct PhaseEstimate {
     pub feed_latency_lower_ms: f64,
     pub feed_latency_upper_ms: f64,
     pub confidence: f64,
-    /// Predicted observation time of the first block with `timestamp == target_ts`.
-    pub predicted_crossing_at: Instant,
+    /// Predicted observation time (UNIX ns) of the first block with
+    /// `timestamp == target_ts`.
     pub predicted_crossing_unix_ns: u64,
-    /// Predicted observation time of the LAST block before `target_ts`.
-    /// This is `t_obs_prev`, the left edge of the FIFO window.
-    pub predicted_prev_at: Instant,
+    /// Predicted observation time (UNIX ns) of the LAST block before
+    /// `target_ts`: `t_obs_prev`, the left edge of the FIFO window.
     pub predicted_prev_unix_ns: u64,
     /// `predicted_crossing_unix_ns - target_ts * 1e9`, in milliseconds.
     /// Observation space (includes `L_eff`).
@@ -125,9 +127,9 @@ pub struct PhaseEstimate {
 
 impl PhaseEstimate {
     /// Absolute UNIX-ns fire time for a given `delta_edge` constant.
-    pub fn fire_unix_ns(&self, delta_edge_ms: f64) -> u64 {
-        (self.predicted_prev_unix_ns as i128 + (delta_edge_ms * 1_000_000.0) as i128)
-            .clamp(0, u64::MAX as i128) as u64
+    pub(crate) fn fire_unix_ns(&self, delta_edge_ms: f64) -> u64 {
+        (i128::from(self.predicted_prev_unix_ns) + (delta_edge_ms * 1_000_000.0) as i128)
+            .clamp(0, i128::from(u64::MAX)) as u64
     }
 }
 
@@ -141,250 +143,175 @@ fn collapse_latency_bounds(lower_ns: i128, upper_ns: i128) -> Option<(i128, i128
     Some((lower_ns.min(upper_ns), lower_ns.max(upper_ns)))
 }
 
-pub struct PhaseTracker {
+pub(crate) struct PhaseTracker {
     samples: VecDeque<PhaseSample>,
     window: Duration,
 }
 
+struct WindowScan {
+    deltas: Vec<u64>,
+    gap_seen: bool,
+    transitions: usize,
+    l_lower_ns: i128,
+    l_upper_ns: i128,
+}
+
+struct InvalidCtx {
+    reason: PhaseInvalid,
+    samples: usize,
+    period_ms: f64,
+    mad_ms: f64,
+    transitions: usize,
+    latency_lower_ms: f64,
+    latency_upper_ms: f64,
+}
+
+/// Median block period and median absolute deviation of the clean deltas.
+fn period_stats(deltas: &mut [u64]) -> (f64, f64, f64) {
+    deltas.sort_unstable();
+    let period_ns = deltas[deltas.len() / 2] as f64;
+    let mut deviations: Vec<f64> = deltas
+        .iter()
+        .map(|d| (*d as f64 - period_ns).abs())
+        .collect();
+    deviations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mad_ns = deviations[deviations.len() / 2];
+    (period_ns, mad_ns, mad_ns / period_ns)
+}
+
 impl PhaseTracker {
-    pub fn new(window: Duration) -> Self {
+    pub(crate) fn new(window: Duration) -> Self {
         Self {
             samples: VecDeque::with_capacity(256),
             window,
         }
     }
 
-    pub fn push_block(&mut self, block: &DecodedFeedBlock) {
+    /// Appends one block, ignoring replays/duplicates that a feed reconnect can
+    /// deliver out of order.
+    pub(crate) fn push_block(&mut self, block: &DecodedFeedBlock) {
         let sample = PhaseSample::from_block(block);
-
-        // Ignore replays and out-of-order frames; the feed session already
-        // guarantees monotonicity, this is a second line of defence.
         if let Some(last) = self.samples.back()
             && sample.sequence_number <= last.sequence_number
         {
             return;
         }
-
         self.samples.push_back(sample);
-        let cutoff = Instant::now().checked_sub(self.window);
-        if let Some(cutoff) = cutoff {
-            while self
-                .samples
-                .front()
-                .map(|s| s.observed_at < cutoff)
-                .unwrap_or(false)
+
+        // Drop samples older than the window, but keep the newest one even if it
+        // is already stale: a stale estimate is rejected, an empty window loses
+        // the diagnosis. If the machine uptime is shorter than the window, there
+        // is nothing to evict yet.
+        if let Some(cutoff) = Instant::now().checked_sub(self.window) {
+            while self.samples.len() > 1
+                && self
+                    .samples
+                    .front()
+                    .is_some_and(|front| front.observed_at < cutoff)
             {
                 self.samples.pop_front();
             }
         }
     }
 
-    pub fn len(&self) -> usize {
+    /// Number of retained samples (tests only).
+    #[cfg(test)]
+    pub(crate) fn sample_count(&self) -> usize {
         self.samples.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+    pub(crate) fn estimate(&self, target_ts: u64) -> PhaseEstimate {
+        self.estimate_at(target_ts)
     }
 
-    pub fn estimate(&self, target_ts: u64) -> PhaseEstimate {
-        self.estimate_at(target_ts, Instant::now())
-    }
+    /// Estimates the block-clock phase for the second `target_ts`.
+    ///
+    /// Fires off the *left edge* of the FIFO window: the first block built at or
+    /// after `T`. `k` is derived from the conservative upper latency bound, and
+    /// an ambiguous `k` caps confidence so `adjust` keeps the static `S*`.
+    pub(crate) fn estimate_at(&self, target_ts: u64) -> PhaseEstimate {
+        let invalid = |ctx: InvalidCtx| Self::invalid(&ctx, target_ts);
 
-    pub fn estimate_at(&self, target_ts: u64, now: Instant) -> PhaseEstimate {
-        let empty = |reason| self.invalid(reason, 0, 0.0, 0.0, 0, 0.0, 0.0, now, target_ts);
-
-        let last = match self.samples.back() {
-            Some(s) => s,
-            None => return empty(PhaseInvalid::NoSamples),
+        let Some(last) = self.samples.back() else {
+            return invalid(InvalidCtx::empty(PhaseInvalid::NoSamples));
         };
-
         if last.timestamp + 1 < target_ts {
-            return empty(PhaseInvalid::StaleLastBlock);
+            return invalid(InvalidCtx::empty(PhaseInvalid::StaleLastBlock));
         }
         if last.timestamp >= target_ts {
-            return empty(PhaseInvalid::FutureLastBlock);
+            return invalid(InvalidCtx::empty(PhaseInvalid::FutureLastBlock));
         }
 
-        // One pass over the window:
-        //  - robust block period from clean consecutive-sequence deltas,
-        //  - L_eff bracket from clean second-boundary transitions.
-        let mut deltas: Vec<u64> = Vec::with_capacity(self.samples.len());
-        let mut prev: Option<&PhaseSample> = None;
-        let mut gap_seen = false;
-        let mut transitions = 0usize;
-        let mut l_lower_ns = i128::MIN;
-        let mut l_upper_ns = i128::MAX;
-
-        for sample in &self.samples {
-            if let Some(p) = prev {
-                if sample.sequence_number != p.sequence_number + 1 {
-                    gap_seen = true;
-                } else {
-                    let delta = sample.observed_unix_ns.saturating_sub(p.observed_unix_ns);
-                    // Only clean, non-batched consecutive blocks may contribute
-                    // either to the period or to the L_eff bracket. A frame
-                    // delayed into the next TCP burst would otherwise inflate a
-                    // bound by tens of ms.
-                    if (DELTA_MIN_NS..=DELTA_MAX_NS).contains(&delta) {
-                        deltas.push(delta);
-
-                        if sample.timestamp == p.timestamp + 1 {
-                            let boundary_ns = sample.timestamp as i128 * 1_000_000_000;
-                            let lower = p.observed_unix_ns as i128 - boundary_ns;
-                            let upper = sample.observed_unix_ns as i128 - boundary_ns;
-                            l_lower_ns = l_lower_ns.max(lower);
-                            l_upper_ns = l_upper_ns.min(upper);
-                            transitions += 1;
-                        }
-                    }
-                }
-            }
-            prev = Some(sample);
+        let mut scan = self.scan_window();
+        if scan.deltas.len() < MIN_VALID_DELTAS {
+            return invalid(InvalidCtx {
+                reason: PhaseInvalid::InsufficientDeltas,
+                samples: self.samples.len(),
+                transitions: scan.transitions,
+                ..InvalidCtx::default()
+            });
         }
 
-        if deltas.len() < MIN_VALID_DELTAS {
-            return self.invalid(
-                PhaseInvalid::InsufficientDeltas,
-                self.samples.len(),
-                0.0,
-                0.0,
-                transitions,
-                0.0,
-                0.0,
-                now,
-                target_ts,
-            );
-        }
-
-        deltas.sort_unstable();
-        let period_ns = deltas[deltas.len() / 2] as f64;
-        let mut deviations: Vec<f64> = deltas
-            .iter()
-            .map(|d| (*d as f64 - period_ns).abs())
-            .collect();
-        deviations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mad_ns = deviations[deviations.len() / 2];
-        let mad_ratio = mad_ns / period_ns;
-
+        let (period_ns, mad_ns, mad_ratio) = period_stats(&mut scan.deltas);
+        let ctx = InvalidCtx {
+            reason: PhaseInvalid::UnstablePeriod,
+            samples: self.samples.len(),
+            period_ms: period_ns / 1_000_000.0,
+            mad_ms: mad_ns / 1_000_000.0,
+            transitions: scan.transitions,
+            latency_lower_ms: 0.0,
+            latency_upper_ms: 0.0,
+        };
         if mad_ratio > MAX_PERIOD_MAD_RATIO {
-            return self.invalid(
-                PhaseInvalid::UnstablePeriod,
-                self.samples.len(),
-                period_ns / 1_000_000.0,
-                mad_ns / 1_000_000.0,
-                transitions,
-                0.0,
-                0.0,
-                now,
-                target_ts,
-            );
+            return invalid(ctx);
+        }
+        if scan.transitions < MIN_TRANSITIONS {
+            return invalid(InvalidCtx {
+                reason: PhaseInvalid::NoSecondBoundary,
+                ..ctx
+            });
         }
 
-        if transitions < MIN_TRANSITIONS {
-            return self.invalid(
-                PhaseInvalid::NoSecondBoundary,
-                self.samples.len(),
-                period_ns / 1_000_000.0,
-                mad_ns / 1_000_000.0,
-                transitions,
-                0.0,
-                0.0,
-                now,
-                target_ts,
-            );
-        }
         // A couple of ms of WebSocket jitter can make max(lower) exceed
         // min(upper). Collapse to a signed interval; reject a real inconsistency.
-        let (l_min_ns, l_max_ns) = match collapse_latency_bounds(l_lower_ns, l_upper_ns) {
-            Some(bounds) => bounds,
-            None => {
-                return self.invalid(
-                    PhaseInvalid::InconsistentLatencyBounds,
-                    self.samples.len(),
-                    period_ns / 1_000_000.0,
-                    mad_ns / 1_000_000.0,
-                    transitions,
-                    l_lower_ns as f64 / 1e6,
-                    l_upper_ns as f64 / 1e6,
-                    now,
-                    target_ts,
-                );
-            }
+        let Some((l_min_ns, l_max_ns)) = collapse_latency_bounds(scan.l_lower_ns, scan.l_upper_ns)
+        else {
+            return invalid(InvalidCtx {
+                reason: PhaseInvalid::InconsistentLatencyBounds,
+                latency_lower_ms: scan.l_lower_ns as f64 / 1e6,
+                latency_upper_ms: scan.l_upper_ns as f64 / 1e6,
+                ..ctx
+            });
         };
         let bracket_ns = l_max_ns - l_min_ns;
+        let bracket_ctx = InvalidCtx {
+            reason: PhaseInvalid::OutOfRange,
+            latency_lower_ms: l_min_ns as f64 / 1e6,
+            latency_upper_ms: l_max_ns as f64 / 1e6,
+            ..ctx
+        };
         if bracket_ns as f64 > period_ns * MAX_BRACKET_RATIO
             || l_max_ns.abs() > MAX_FEED_LATENCY_NS
             || l_min_ns.abs() > MAX_FEED_LATENCY_NS
         {
-            return self.invalid(
-                PhaseInvalid::OutOfRange,
-                self.samples.len(),
-                period_ns / 1_000_000.0,
-                mad_ns / 1_000_000.0,
-                transitions,
-                l_min_ns as f64 / 1e6,
-                l_max_ns as f64 / 1e6,
-                now,
-                target_ts,
-            );
+            return invalid(bracket_ctx);
         }
 
-        // Conservative: use the upper bound so `k` can never round down. An
-        // overestimate costs at most one block (late), an underestimate reverts.
-        let feed_latency_ns = l_max_ns;
-
-        let target_ns = target_ts as i128 * 1_000_000_000;
-        let remaining_base_ns = target_ns - last.observed_unix_ns as i128;
-        let k_lower = ((remaining_base_ns + l_min_ns).max(0) as f64 / period_ns)
-            .ceil()
-            .max(1.0);
-        let k_upper = ((remaining_base_ns + l_max_ns).max(0) as f64 / period_ns)
-            .ceil()
-            .max(1.0);
-        let k_ambiguous = k_lower != k_upper;
-        let k = k_upper;
-        let k_ns = (k * period_ns) as i128;
-
-        let crossing_unix_ns = last.observed_unix_ns as i128 + k_ns;
-        let prev_unix_ns = crossing_unix_ns - period_ns as i128;
-
-        // Observation-space offset of the predicted crossing block.
-        let crossing_phase_ms = (crossing_unix_ns - target_ns) as f64 / 1e6;
-
-        let mut confidence = 0.30f64;
-        if self.samples.len() >= MIN_SAMPLES {
-            confidence += 0.15;
-        }
-        if mad_ratio < 0.015 {
-            confidence += 0.20;
-        } else {
-            confidence += 0.08;
-        }
-        if !gap_seen {
-            confidence += 0.15;
-        }
-        if transitions >= 3 && bracket_ns <= 40_000_000 {
-            confidence += 0.15;
-        } else {
-            confidence += 0.05;
-        }
+        let (k_lower, k_upper, crossing_unix_ns, prev_unix_ns) =
+            predict_crossing(last, target_ts, period_ns, l_min_ns, l_max_ns);
         // If the latency bracket straddles a block boundary, `k` is ambiguous by
         // one whole block. Keep `adjust` on the static S* in that case.
-        if k_ambiguous {
-            confidence = confidence.min(0.55);
-        } else {
-            confidence += 0.10;
-        }
-        let confidence = confidence.clamp(0.0, 1.0);
-
-        // Convert the absolute UNIX-ns predictions back to the local monotonic
-        // clock using one wall-clock anchor, so both instants stay consistent.
-        let unix_now = crate::transport::execution::unix_now_ns();
-        let to_instant = |unix_ns: i128| {
-            let delta = unix_ns.saturating_sub(unix_now as i128).max(0) as u64;
-            now + Duration::from_nanos(delta)
-        };
+        let k_ambiguous = k_lower != k_upper;
+        let confidence = confidence_for(&ConfidenceInput {
+            samples: self.samples.len(),
+            mad_ratio,
+            gap_seen: scan.gap_seen,
+            transitions: scan.transitions,
+            bracket_ns,
+            k_ambiguous,
+        });
+        let second_edge_ns = i128::from(target_ts) * 1_000_000_000;
+        let crossing_phase_ms = (crossing_unix_ns - second_edge_ns) as f64 / 1e6;
 
         PhaseEstimate {
             valid: true,
@@ -392,57 +319,171 @@ impl PhaseTracker {
             period_ms: period_ns / 1_000_000.0,
             period_mad_ms: mad_ns / 1_000_000.0,
             samples: self.samples.len(),
-            boundary_transitions: transitions,
-            k_lower: k_lower as u64,
-            k_upper: k_upper as u64,
-            feed_latency_ms: feed_latency_ns as f64 / 1e6,
-            feed_latency_lower_ms: l_lower_ns as f64 / 1e6,
-            feed_latency_upper_ms: l_upper_ns as f64 / 1e6,
+            boundary_transitions: scan.transitions,
+            k_lower,
+            k_upper,
+            feed_latency_ms: l_max_ns as f64 / 1e6,
+            feed_latency_lower_ms: l_min_ns as f64 / 1e6,
+            feed_latency_upper_ms: l_max_ns as f64 / 1e6,
             confidence,
-            predicted_crossing_at: to_instant(crossing_unix_ns),
             predicted_crossing_unix_ns: crossing_unix_ns as u64,
-            predicted_prev_at: to_instant(prev_unix_ns),
             predicted_prev_unix_ns: prev_unix_ns as u64,
             crossing_phase_ms,
         }
     }
 
+    /// One pass over the window: robust deltas plus the `L_eff` bracket.
+    fn scan_window(&self) -> WindowScan {
+        let mut scan = WindowScan {
+            deltas: Vec::with_capacity(self.samples.len()),
+            gap_seen: false,
+            transitions: 0,
+            l_lower_ns: i128::MIN,
+            l_upper_ns: i128::MAX,
+        };
+        let mut prev: Option<&PhaseSample> = None;
+
+        for sample in &self.samples {
+            let Some(p) = prev else {
+                prev = Some(sample);
+                continue;
+            };
+            if sample.sequence_number != p.sequence_number + 1 {
+                scan.gap_seen = true;
+                prev = Some(sample);
+                continue;
+            }
+
+            let delta = sample.observed_unix_ns.saturating_sub(p.observed_unix_ns);
+            // Only clean, non-batched consecutive blocks may contribute either
+            // to the period or to the `L_eff` bracket. A frame delayed into the
+            // next TCP burst would otherwise inflate a bound by tens of ms.
+            if (DELTA_MIN_NS..=DELTA_MAX_NS).contains(&delta) {
+                scan.deltas.push(delta);
+                if sample.timestamp == p.timestamp + 1 {
+                    let boundary_ns = i128::from(sample.timestamp) * 1_000_000_000;
+                    scan.l_lower_ns = scan
+                        .l_lower_ns
+                        .max(i128::from(p.observed_unix_ns) - boundary_ns);
+                    scan.l_upper_ns = scan
+                        .l_upper_ns
+                        .min(i128::from(sample.observed_unix_ns) - boundary_ns);
+                    scan.transitions += 1;
+                }
+            }
+            prev = Some(sample);
+        }
+        scan
+    }
+
     /// Builds an invalid estimate while keeping the monotonic/unix anchors sane.
-    #[allow(clippy::too_many_arguments)]
-    fn invalid(
-        &self,
-        reason: PhaseInvalid,
-        samples: usize,
-        period_ms: f64,
-        mad_ms: f64,
-        transitions: usize,
-        latency_lower_ms: f64,
-        latency_upper_ms: f64,
-        now: Instant,
-        target_ts: u64,
-    ) -> PhaseEstimate {
-        let target_ns = target_ts * 1_000_000_000;
-        let unix_now = crate::transport::execution::unix_now_ns();
+    fn invalid(ctx: &InvalidCtx, target_ts: u64) -> PhaseEstimate {
+        let boundary_ns = target_ts * 1_000_000_000;
+        let wall_now_ns = crate::runtime::unix_now_ns();
         PhaseEstimate {
             valid: false,
-            invalid_reason: Some(reason),
-            period_ms,
-            period_mad_ms: mad_ms,
-            samples,
-            boundary_transitions: transitions,
+            invalid_reason: Some(ctx.reason),
+            period_ms: ctx.period_ms,
+            period_mad_ms: ctx.mad_ms,
+            samples: ctx.samples,
+            boundary_transitions: ctx.transitions,
             k_lower: 0,
             k_upper: 0,
             feed_latency_ms: 0.0,
-            feed_latency_lower_ms: latency_lower_ms,
-            feed_latency_upper_ms: latency_upper_ms,
+            feed_latency_lower_ms: ctx.latency_lower_ms,
+            feed_latency_upper_ms: ctx.latency_upper_ms,
             confidence: 0.0,
-            predicted_crossing_at: now,
-            predicted_crossing_unix_ns: target_ns.max(unix_now),
-            predicted_prev_at: now,
-            predicted_prev_unix_ns: target_ns.max(unix_now),
+            predicted_crossing_unix_ns: boundary_ns.max(wall_now_ns),
+            predicted_prev_unix_ns: boundary_ns.max(wall_now_ns),
             crossing_phase_ms: 0.0,
         }
     }
+}
+
+impl Default for InvalidCtx {
+    fn default() -> Self {
+        Self {
+            reason: PhaseInvalid::NoSamples,
+            samples: 0,
+            period_ms: 0.0,
+            mad_ms: 0.0,
+            transitions: 0,
+            latency_lower_ms: 0.0,
+            latency_upper_ms: 0.0,
+        }
+    }
+}
+
+impl InvalidCtx {
+    fn empty(reason: PhaseInvalid) -> Self {
+        Self {
+            reason,
+            ..Self::default()
+        }
+    }
+}
+
+struct ConfidenceInput {
+    samples: usize,
+    mad_ratio: f64,
+    gap_seen: bool,
+    transitions: usize,
+    bracket_ns: i128,
+    k_ambiguous: bool,
+}
+
+/// Confidence in [0, 1]; an ambiguous `k` caps it below the `adjust` threshold.
+fn confidence_for(input: &ConfidenceInput) -> f64 {
+    let mut confidence = 0.30f64;
+    if input.samples >= MIN_SAMPLES {
+        confidence += 0.15;
+    }
+    if input.mad_ratio < 0.015 {
+        confidence += 0.20;
+    } else {
+        confidence += 0.08;
+    }
+    if !input.gap_seen {
+        confidence += 0.15;
+    }
+    if input.transitions >= 3 && input.bracket_ns <= 40_000_000 {
+        confidence += 0.15;
+    } else {
+        confidence += 0.05;
+    }
+    if input.k_ambiguous {
+        confidence = confidence.min(0.55);
+    } else {
+        confidence += 0.10;
+    }
+    confidence.clamp(0.0, 1.0)
+}
+
+/// `(k_lower, k_upper, crossing_unix_ns, prev_unix_ns)` for the target second.
+fn predict_crossing(
+    last: &PhaseSample,
+    target_ts: u64,
+    period_ns: f64,
+    l_min_ns: i128,
+    l_max_ns: i128,
+) -> (u64, u64, i128, i128) {
+    let boundary_ns = i128::from(target_ts) * 1_000_000_000;
+    let remaining_base_ns = boundary_ns - i128::from(last.observed_unix_ns);
+    let k_lower = ((remaining_base_ns + l_min_ns).max(0) as f64 / period_ns)
+        .ceil()
+        .max(1.0);
+    let k_upper = ((remaining_base_ns + l_max_ns).max(0) as f64 / period_ns)
+        .ceil()
+        .max(1.0);
+    let k_ns = (k_upper * period_ns) as i128;
+    let crossing_unix_ns = i128::from(last.observed_unix_ns) + k_ns;
+    let prev_unix_ns = crossing_unix_ns - period_ns as i128;
+    (
+        k_lower as u64,
+        k_upper as u64,
+        crossing_unix_ns,
+        prev_unix_ns,
+    )
 }
 
 #[cfg(test)]
@@ -534,14 +575,15 @@ mod tests {
         );
 
         // Ground truth: the last block whose build time is still < target second.
-        let target_ns = target_ts * 1_000_000_000;
+        let boundary_ns = target_ts * 1_000_000_000;
         let mut j = blocks.len() as u64 - 1;
-        while start + (j + 1) * P_NS < target_ns {
+        while start + (j + 1) * P_NS < boundary_ns {
             j += 1;
         }
         let truth_prev_obs = start + j * P_NS + FEED_LATENCY_NS;
 
-        let error_ms = (est.predicted_prev_unix_ns as i128 - truth_prev_obs as i128) as f64 / 1e6;
+        let error_ms =
+            (i128::from(est.predicted_prev_unix_ns) - i128::from(truth_prev_obs)) as f64 / 1e6;
         assert!(
             error_ms.abs() < 1.5,
             "left-edge prediction error {error_ms:.2}ms"
@@ -555,13 +597,13 @@ mod tests {
     #[test]
     fn predicts_with_35ms_feed_latency_and_late_window() {
         let target_ts = 1_700_000_000u64;
-        let target_ns = target_ts * 1_000_000_000;
+        let boundary_ns = target_ts * 1_000_000_000;
         let period = 100_000_000u64; // 100ms, no drift: worst case for the bracket
         let latency = 35_000_000u64;
 
         // Blocks at T-2005 .. T-305 (18 blocks, two clean second transitions).
         // The freeze point is T-300ms, so the tracker only sees up to T-305ms.
-        let start = target_ns - 2_005_000_000;
+        let start = boundary_ns - 2_005_000_000;
         let blocks = SyntheticBuilder::new(start)
             .with_period(period)
             .with_feed_latency(latency)
@@ -589,8 +631,9 @@ mod tests {
         );
 
         // Ground truth: B_last<T is at T-5ms, observed at T+30ms.
-        let truth_prev_obs = target_ns - 5_000_000 + latency;
-        let error_ms = (est.predicted_prev_unix_ns as i128 - truth_prev_obs as i128) as f64 / 1e6;
+        let truth_prev_obs = boundary_ns - 5_000_000 + latency;
+        let error_ms =
+            (i128::from(est.predicted_prev_unix_ns) - i128::from(truth_prev_obs)) as f64 / 1e6;
         assert!(
             error_ms.abs() < 1.5,
             "left-edge prediction with late window error {error_ms:.2}ms (old bug would be ~100ms)"
@@ -608,6 +651,39 @@ mod tests {
             "ambiguous k must keep adjust on static S*, confidence {}",
             est.confidence
         );
+    }
+
+    #[test]
+    fn ignores_replayed_sequence_numbers() {
+        let mut tracker = PhaseTracker::new(Duration::from_secs(60));
+        let blocks = SyntheticBuilder::new(1_700_000_000_000_000_000)
+            .with_blocks(4)
+            .build();
+        for block in &blocks {
+            tracker.push_block(block);
+        }
+        assert_eq!(tracker.sample_count(), 4);
+
+        // A feed reconnect can replay an already-seen block; it must not be
+        // appended (that would fake a `gap_seen` and break `back()` monotonicity).
+        tracker.push_block(&blocks[1]);
+        tracker.push_block(&blocks[0]);
+        assert_eq!(tracker.sample_count(), 4);
+    }
+
+    #[test]
+    fn keeps_samples_when_uptime_is_shorter_than_window() {
+        // A window longer than any plausible uptime makes `Instant::checked_sub`
+        // return `None`; the tracker must keep every sample instead of evicting
+        // all but the newest one.
+        let mut tracker = PhaseTracker::new(Duration::from_hours(876_000));
+        let blocks = SyntheticBuilder::new(1_700_000_000_000_000_000)
+            .with_blocks(5)
+            .build();
+        for block in &blocks {
+            tracker.push_block(block);
+        }
+        assert_eq!(tracker.sample_count(), 5);
     }
 
     #[test]

@@ -8,13 +8,17 @@ Microsecond-engineered Rust bot for competitive NFT minting on Robinhood Chain (
 
 ```bash
 make build        # Release binary with target-cpu=native, LTO fat, codegen-units=1, panic=unwind
-make test         # 34 unit tests (crypto, timing, boundary, feed_decoder, phase tracker, pre-staging, HTTP parsing)
+make test         # 36 unit tests (crypto, timing, boundary, feed_decoder, phase tracker, pre-staging, HTTP parsing)
+make lint         # fmt --check + clippy --all-targets -D warnings (the quality gate)
+make verify       # lint + test + deslop-please architectural lints
 make check        # Fast syntax/type check (cargo check)
 make setcap       # Linux only: CAP_NET_ADMIN, CAP_SYS_NICE, CAP_IPC_LOCK on binary
 make help         # Full command reference
 ```
 
 RUSTFLAGS defaults to `-C target-cpu=native` (set in Makefile). Never run `cargo build` directly for release — always use `make build`.
+
+Lints live in `Cargo.toml` (`[lints.rust]` + `[lints.clippy]`) and `clippy.toml`, so `cargo check`, `cargo clippy` and rust-analyzer all enforce them. `dead_code`, `unreachable_pub`, `unwrap_used`, `expect_used`, `panic`, `undocumented_unsafe_blocks` are **deny**: production code must return `Result`, every `unsafe` block needs a `// SAFETY:` comment, and any unused item fails the build. Tests are exempt from the unwrap/expect/panic bans via `clippy.toml`.
 
 ## CLI Subcommands
 
@@ -33,23 +37,35 @@ RUSTFLAGS defaults to `-C target-cpu=native` (set in Makefile). Never run `cargo
 
 ```
 src/
-  main.rs          # CLI entry (clap), orchestrates 5-stage production run
+  main.rs          # CLI entry (clap) + command routing only
+  runtime.rs       # mlockall, CPU pinning, SCHED_FIFO, unix_now_ns, bounded spins, padded atomics
+  race/
+    mod.rs         # prepare -> feed -> ingress -> dispatch orchestration
+    worker.rs      # Warm per-route firing worker (owns its socket, self-timed)
+    stages.rs      # Stages 2-5: JSON-RPC receipt, feed conf, onchain receipt, dashboard
   config.rs        # TOML config loader, env var override (ROBINHOOD_PRIVATE_KEY)
   recon.rs         # Onchain pre-flight: startTime, fee recipients, gas, simulation
-  calibrate.rs     # Stream analysis, probe calibration, RBD statistics, L1 verification
+  calibrate/
+    mod.rs         # Facade: calibrate_probe / calibrate_stream / calibrate_prestage / feed tools
+    boundary.rs    # Target-second boundary classification + left-edge offset math
+    artifact.rs    # CalibrationArtifact + transfer-function report table
+    probe.rs       # Active RBD calibration (fire timestamped probes)
+    prestage.rs    # Zero-gas last-byte pre-staging A/B test
+    stream.rs      # Passive stream cadence / transport age analysis
+    feed_tools.rs  # Capture, ECDSA verify, RPC reconcile, L1 signer check
   benchmark.rs     # Keep-Alive HTTP ingress tail-latency benchmark
   signer.rs        # EIP-1559 tx construction, signing, RLP encoding
   contracts/
     seadrop.rs     # SeaDrop ABI, ERC-721, mint encoding, transfer log parsing
     l1.rs          # Ethereum L1 SequencerInbox ABI (isBatchPoster check)
   transport/
-    socket.rs      # TCP/TLS setup, DNS resolution, TCP_NODELAY, SO_KEEPALIVE(15s), SO_NOSIGPIPE
-    response.rs    # HTTP/1.1 response parser (Content-Length + Chunked)
-    execution.rs   # mlockall, pinning, SCHED_FIFO, padded atomics, raw_send_all, fast_write_and_flush
-    prepared_tls.rs # Cold-path TLS 1.3 record pre-encryption + single-record validation
+    mod.rs         # Facade: Endpoint, Ingress, FeedSession, PhaseTracker, HttpResponse
+    ingress.rs     # DNS/TLS setup, TCP tuning, warm probe, preencrypt, raw send, response drain
+    prepared_tls.rs # PreparedRecord + single TLS 1.3 record validation
     phase.rs       # Feed block-clock estimator (left edge B_last<T, not T)
-    feed_decoder.rs # Arbitrum Nitro BroadcastMessage decode + ecrecover signature verify
+    feed_decoder.rs # Nitro frame decode + ecrecover (FeedCodec::inspect)
     feed_session.rs # Persistent WebSocket feed session with auto-reconnect, frame-arrival timestamp
+    response.rs    # HTTP/1.1 response parser (Content-Length + Chunked) + JSON-RPC helpers
 scripts/
   setup_aws_hft.sh          # Base OS/toolchain/sysctl tuning (safe, no reboot)
   apply_kernel_isolation.sh # Opt-in GRUB isolcpus + IRQ/XPS (requires reboot)
@@ -59,7 +75,9 @@ tests/fixtures/
   verified_message.json  # Real Nitro feed frame for feed_decoder tests
 ```
 
-**Data flow**: `config.toml` → `recon` (onchain state) → `calibrate` (empirical offset) → `signer` (pre-sign tx) → `transport` (dual-fire dispatch)
+**Data flow**: `config.toml` → `recon` (onchain state) → `calibrate` (empirical offset) → `signer` (pre-sign tx) → `race` (dual-fire dispatch) → `transport` (wire)
+
+Both `transport` and `calibrate` are **deep modules**: every submodule is private and only a handful of facades are re-exported. `transport` exposes `Endpoint`/`Ingress`, `FeedSession`/`FeedCodec`, `PhaseTracker` and `HttpResponse`; `calibrate` exposes the CLI entry points. Keep it that way — `deslop-please` fails on shallow modules and files over 2000 lines.
 
 ## Gotchas an Agent Would Miss
 

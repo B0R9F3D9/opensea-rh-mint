@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct Config {
+pub(crate) struct Config {
     pub network: NetworkConfig,
     pub wallet: WalletConfig,
     pub drop: DropConfig,
@@ -13,7 +13,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct NetworkConfig {
+pub(crate) struct NetworkConfig {
     pub chain_id: u64,
     pub sequencer_domain: String,
     pub sequencer_feed_ws: String,
@@ -29,12 +29,12 @@ pub struct NetworkConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct WalletConfig {
+pub(crate) struct WalletConfig {
     pub private_key: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct DropConfig {
+pub(crate) struct DropConfig {
     pub seadrop_address: Address,
     pub nft_contract: Address,
     pub fee_recipient: Address,
@@ -44,7 +44,7 @@ pub struct DropConfig {
 /// Phase-lock policy for the live Sequencer Feed block clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum PhaseMode {
+pub(crate) enum PhaseMode {
     /// Disable the tracker entirely (static `submission_offset_ms` only).
     Off,
     /// Predict and log the phase-derived fire time, but keep the static offset.
@@ -65,7 +65,7 @@ impl std::fmt::Display for PhaseMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct TimingConfig {
+pub(crate) struct TimingConfig {
     pub target_timestamp: u64,
     pub submission_offset_ms: i64,
     pub spin_lead_time_ms: u64,
@@ -79,7 +79,7 @@ pub struct TimingConfig {
     pub fallback_core_id: usize,
     pub enable_dual_fire: bool,
 
-    /// Pre-stage the final 1..=prestage_lead_ms milliseconds of the HTTP request.
+    /// Pre-stage the final `1..=prestage_lead_ms` milliseconds of the HTTP request.
     /// 0 disables last-byte pre-staging. Only applied to the pre-encrypted TLS 1.3
     /// fast path; the fallback socket always sends the full record in one shot.
     #[serde(default)]
@@ -101,11 +101,11 @@ pub struct TimingConfig {
     #[serde(default = "default_phase_freeze_lead_ms")]
     pub phase_freeze_lead_ms: u64,
 
-    /// Enable SCHED_FIFO on the two isolated firing workers (Linux only).
+    /// Enable `SCHED_FIFO` on the two isolated firing workers (Linux only).
     #[serde(default = "default_true")]
     pub enable_sched_fifo: bool,
 
-    /// SCHED_FIFO priority for firing workers (1..=99).
+    /// `SCHED_FIFO` priority for firing workers (1..=99).
     #[serde(default = "default_sched_fifo_priority")]
     pub sched_fifo_priority: i32,
 }
@@ -132,7 +132,7 @@ fn default_true() -> bool {
 
 /// Normalizes an ingress endpoint (`1.2.3.4`, `1.2.3.4:443`, `host:port`) into a
 /// canonical `ip:port` form. Empty strings and `none` become `None`.
-pub fn normalize_ingress_endpoint(raw: &str) -> Option<String> {
+pub(crate) fn normalize_ingress_endpoint(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return None;
@@ -147,7 +147,7 @@ pub fn normalize_ingress_endpoint(raw: &str) -> Option<String> {
 }
 
 impl Config {
-    pub fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+    pub(crate) fn load<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let content = fs::read_to_string(path.as_ref()).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to read config file {}: {e}",
