@@ -1,8 +1,8 @@
 use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy::network::TxSignerSync;
 use alloy::network::eip2718::Encodable2718;
 use alloy::primitives::{Address, Bytes, TxKind, U256};
 use alloy::signers::local::PrivateKeySigner;
-use alloy::network::TxSignerSync;
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub fn create_signer(private_key_hex: &str) -> anyhow::Result<PrivateKeySigner> 
         .map_err(|e| anyhow::anyhow!("Failed to parse private key: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)] // a flat, typed transaction builder reads better than a params struct
 pub fn build_and_sign_eip1559_transaction(
     signer: &PrivateKeySigner,
     chain_id: u64,
@@ -47,7 +48,8 @@ pub fn build_and_sign_eip1559_transaction(
         input: Bytes::from(calldata),
     };
 
-    let sig = signer.sign_transaction_sync(&mut tx)
+    let sig = signer
+        .sign_transaction_sync(&mut tx)
         .map_err(|e| anyhow::anyhow!("Transaction signing failed: {e}"))?;
 
     let tx_envelope: TxEnvelope = tx.into_signed(sig).into();

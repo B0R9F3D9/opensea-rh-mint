@@ -10,6 +10,7 @@ use tokio_rustls::TlsConnector;
 #[derive(Debug, Clone)]
 pub struct BenchmarkStats {
     pub target_label: String,
+    pub target_addr: SocketAddr,
     pub dns_duration: Duration,
     pub tcp_connect_duration: Duration,
     pub tls_handshake_duration: Duration,
@@ -41,7 +42,10 @@ pub async fn benchmark_single_target(
     let tcp_start = Instant::now();
     let tcp_stream = connect_low_latency_tcp(target_addr).await?;
     let tcp_duration = tcp_start.elapsed();
-    println!("    [1/3] TCP Connected with TCP_NODELAY in {:?}", tcp_duration);
+    println!(
+        "    [1/3] TCP Connected with TCP_NODELAY in {:?}",
+        tcp_duration
+    );
 
     // 2. TLS Handshake with ALPN http/1.1
     let tls_config = create_tls_config()?;
@@ -52,7 +56,10 @@ pub async fn benchmark_single_target(
     let tls_start = Instant::now();
     let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
     let tls_duration = tls_start.elapsed();
-    println!("    [2/3] TLS 1.3 Handshake (ALPN http/1.1) in {:?}", tls_duration);
+    println!(
+        "    [2/3] TLS 1.3 Handshake (ALPN http/1.1) in {:?}",
+        tls_duration
+    );
 
     // 3. Warm POST Round-Trips over persistent Keep-Alive connection
     println!("    [3/3] Executing {samples} warm HTTP POST round-trips...");
@@ -150,12 +157,13 @@ pub async fn benchmark_single_target(
     }
     println!();
 
-    if hist.len() == 0 {
+    if hist.is_empty() {
         anyhow::bail!("No valid samples collected for {label}");
     }
 
     Ok(BenchmarkStats {
         target_label: format!("{label} ({target_addr})"),
+        target_addr,
         dns_duration: Duration::ZERO,
         tcp_connect_duration: tcp_duration,
         tls_handshake_duration: tls_duration,
@@ -182,7 +190,9 @@ pub async fn run_multi_route_benchmark(
     println!("🚀 MULTI-ROUTE INGRESS BENCHMARK SUITE");
     println!("  Sequencer Domain: {sequencer_domain}:{sequencer_port}");
     println!("  Samples Per Route: {samples_per_route}");
-    println!("  Probe: Warm JSON-RPC RTT (eth_sendRawTransaction 0x00 payload over Keep-Alive TLS channel)");
+    println!(
+        "  Probe: Warm JSON-RPC RTT (eth_sendRawTransaction 0x00 payload over Keep-Alive TLS channel)"
+    );
     println!("========================================================");
 
     // 1. Resolve all Sequencer Ingress IPs
@@ -190,7 +200,11 @@ pub async fn run_multi_route_benchmark(
     let sequencer_ips = resolve_domain_ips(sequencer_domain, sequencer_port).await?;
     let dns_dur = dns_start.elapsed();
 
-    println!("  DNS resolved {} IPv4 IP(s) for {sequencer_domain} in {:?}:", sequencer_ips.len(), dns_dur);
+    println!(
+        "  DNS resolved {} IPv4 IP(s) for {sequencer_domain} in {:?}:",
+        sequencer_ips.len(),
+        dns_dur
+    );
     for (idx, ip) in sequencer_ips.iter().enumerate() {
         println!("    [{idx}] {ip}");
     }
@@ -219,23 +233,31 @@ pub async fn run_multi_route_benchmark(
     }
 
     // 3. Optional: Benchmark Provider RPC across all its resolved IPs symmetrically
-    if let Some(rpc_url_str) = provider_rpc_url {
-        if let Ok(url) = url::Url::parse(rpc_url_str) {
-            let host = url.host_str().unwrap_or("");
-            let port = url.port_or_known_default().unwrap_or(443);
-            let path = if url.path().is_empty() { "/" } else { url.path() };
+    if let Some(rpc_url_str) = provider_rpc_url
+        && let Ok(url) = url::Url::parse(rpc_url_str)
+    {
+        let host = url.host_str().unwrap_or("");
+        let port = url.port_or_known_default().unwrap_or(443);
+        let path = if url.path().is_empty() {
+            "/"
+        } else {
+            url.path()
+        };
 
-            println!("\n  🌐 Benchmarking Provider RPC: {rpc_url_str}");
-            match resolve_domain_ips(host, port).await {
-                Ok(rpc_ips) => {
-                    println!("  DNS resolved {} IPv4 IP(s) for Provider RPC {host}:", rpc_ips.len());
-                    for (idx, &ip) in rpc_ips.iter().enumerate() {
-                        let label = if rpc_ips.len() > 1 {
-                            format!("Provider RPC IP #{}", idx + 1)
-                        } else {
-                            "Provider RPC".to_string()
-                        };
-                        match benchmark_single_target(
+        println!("\n  🌐 Benchmarking Provider RPC: {rpc_url_str}");
+        match resolve_domain_ips(host, port).await {
+            Ok(rpc_ips) => {
+                println!(
+                    "  DNS resolved {} IPv4 IP(s) for Provider RPC {host}:",
+                    rpc_ips.len()
+                );
+                for (idx, &ip) in rpc_ips.iter().enumerate() {
+                    let label = if rpc_ips.len() > 1 {
+                        format!("Provider RPC IP #{}", idx + 1)
+                    } else {
+                        "Provider RPC".to_string()
+                    };
+                    match benchmark_single_target(
                             host,
                             ip,
                             samples_per_route,
@@ -248,17 +270,17 @@ pub async fn run_multi_route_benchmark(
                                 println!("    ⚠️ Skipping target {label} ({ip}): {e}");
                             }
                         }
-                    }
                 }
-                Err(e) => {
-                    println!("  ⚠️ Failed to resolve Provider RPC {host}: {e}");
-                }
+            }
+            Err(e) => {
+                println!("  ⚠️ Failed to resolve Provider RPC {host}: {e}");
             }
         }
     }
 
     if !all_stats.is_empty() {
         print_comparative_table(&all_stats);
+        print_ingress_recommendation(&all_stats);
     } else {
         println!("⚠️ No targets succeeded benchmark.");
     }
@@ -272,6 +294,55 @@ pub async fn run_warm_ingress_benchmark(
 ) -> anyhow::Result<()> {
     run_multi_route_benchmark(sequencer_domain, sequencer_port, samples, None).await?;
     Ok(())
+}
+
+pub fn print_ingress_recommendation(stats_list: &[BenchmarkStats]) {
+    let mut ingress: Vec<&BenchmarkStats> = stats_list
+        .iter()
+        .filter(|s| s.target_label.starts_with("Sequencer Ingress"))
+        .collect();
+    if ingress.is_empty() {
+        ingress = stats_list.iter().collect();
+    }
+    ingress.sort_by_key(|s| s.p50_us);
+
+    println!("🎯 RECOMMENDED DUAL-FIRE CONFIG (lowest p50, then p99):");
+    let best = ingress[0];
+    println!(
+        "  [network] selected_ingress_ip = \"{}\"   # p50 {:.3}ms / p99 {:.3}ms",
+        best.target_addr,
+        best.p50_us as f64 / 1000.0,
+        best.p99_us as f64 / 1000.0
+    );
+
+    match ingress
+        .iter()
+        .skip(1)
+        .find(|s| s.target_addr != best.target_addr)
+    {
+        Some(second) => {
+            println!(
+                "  [network] fallback_ingress_ip = \"{}\"   # p50 {:.3}ms / p99 {:.3}ms",
+                second.target_addr,
+                second.p50_us as f64 / 1000.0,
+                second.p99_us as f64 / 1000.0
+            );
+            if second.p50_us.saturating_sub(best.p50_us) < 200 {
+                println!(
+                    "  ⚠️ Both routes are within 0.2ms at p50 — they may share the same Envoy/AZ. Benchmark from each physical AZ ID before trusting the split."
+                );
+            }
+        }
+        None => {
+            println!(
+                "  [network] fallback_ingress_ip = \"\"   # only one distinct ingress IP resolved"
+            );
+            println!(
+                "  ⚠️ Dual-Fire cannot be split. Resolve additional IPs or deploy in the AZ that owns the fastest one."
+            );
+        }
+    }
+    println!();
 }
 
 pub fn print_comparative_table(stats_list: &[BenchmarkStats]) {

@@ -1,10 +1,11 @@
 use alloy::consensus::TxEnvelope;
-use alloy::primitives::{keccak256, Address, B256};
+use alloy::primitives::{Address, B256, keccak256};
 use alloy_rlp::Decodable;
 use base64::Engine;
 use k256::ecdsa::{RecoveryId, Signature as K256Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::time::Instant;
 
 pub const FEED_PREFIX: &[u8] = b"Arbitrum Nitro Feed:";
 pub const MAINNET_CHAIN_ID: u64 = 4663;
@@ -66,6 +67,11 @@ pub struct DecodedFeedBlock {
     pub timestamp: u64,
     pub delayed_messages_read: u64,
     pub transactions: Vec<String>, // Decoded tx hashes in order
+    /// Local monotonic instant taken immediately after the WebSocket frame was
+    /// received, before JSON parsing, Brotli decompression and ecrecover.
+    pub observed_at: Instant,
+    /// Same instant expressed as UNIX nanoseconds (for calibration math).
+    pub observed_unix_ns: u64,
 }
 
 /// Computes minimal big-endian bytes (Go's big.Int.Bytes(): no leading zeroes, empty for zero).
@@ -94,20 +100,31 @@ pub fn signature_payload(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow:
         }
     }
 
-    if let Some(ref meta) = entry.block_metadata {
-        if !meta.is_empty() {
-            let bytes = base64::engine::general_purpose::STANDARD.decode(meta)
-                .map_err(|e| anyhow::anyhow!("Invalid blockMetadata base64: {e}"))?;
-            out.extend_from_slice(&bytes);
-        }
+    if let Some(ref meta) = entry.block_metadata
+        && !meta.is_empty()
+    {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(meta)
+            .map_err(|e| anyhow::anyhow!("Invalid blockMetadata base64: {e}"))?;
+        out.extend_from_slice(&bytes);
     }
 
-    out.extend_from_slice(&entry.message.delayed_messages_read.unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(
+        &entry
+            .message
+            .delayed_messages_read
+            .unwrap_or(0)
+            .to_be_bytes(),
+    );
 
     let header = &entry.message.message.header;
     out.push(header.kind);
 
-    let sender_hex = header.sender.as_deref().unwrap_or("").trim_start_matches("0x");
+    let sender_hex = header
+        .sender
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches("0x");
     let sender_bytes = if !sender_hex.is_empty() {
         hex::decode(sender_hex)
             .map_err(|e| anyhow::anyhow!("Invalid sender hex in feed header: {e}"))?
@@ -147,17 +164,26 @@ pub fn signature_hash(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Re
 }
 
 pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Result<Address> {
-    let sig_value = entry.signature_v2.as_ref()
+    let sig_value = entry
+        .signature_v2
+        .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Missing signatureV2 in feed message"))?;
 
     let sig_bytes = match sig_value {
-        serde_json::Value::String(s) => {
-            base64::engine::general_purpose::STANDARD.decode(s)
-                .map_err(|e| anyhow::anyhow!("Invalid signatureV2 base64: {e}"))?
-        }
+        serde_json::Value::String(s) => base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(|e| anyhow::anyhow!("Invalid signatureV2 base64: {e}"))?,
         serde_json::Value::Object(map) => {
-            let r_str = map.get("r").and_then(|v| v.as_str()).unwrap_or("").trim_start_matches("0x");
-            let s_str = map.get("s").and_then(|v| v.as_str()).unwrap_or("").trim_start_matches("0x");
+            let r_str = map
+                .get("r")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches("0x");
+            let s_str = map
+                .get("s")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches("0x");
             let v_val = map.get("v").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
 
             let mut bytes = Vec::with_capacity(65);
@@ -172,7 +198,10 @@ pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Re
     };
 
     if sig_bytes.len() != 65 {
-        return Err(anyhow::anyhow!("Invalid signature length: {}", sig_bytes.len()));
+        return Err(anyhow::anyhow!(
+            "Invalid signature length: {}",
+            sig_bytes.len()
+        ));
     }
 
     let mut v = sig_bytes[64];
@@ -182,8 +211,7 @@ pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Re
         return Err(anyhow::anyhow!("Invalid recovery ID v: {v}"));
     }
 
-    let recid = RecoveryId::try_from(v)
-        .map_err(|e| anyhow::anyhow!("Invalid RecoveryId: {e}"))?;
+    let recid = RecoveryId::try_from(v).map_err(|e| anyhow::anyhow!("Invalid RecoveryId: {e}"))?;
     let signature = K256Signature::from_slice(&sig_bytes[..64])
         .map_err(|e| anyhow::anyhow!("Invalid ECDSA signature: {e}"))?;
 
@@ -203,8 +231,8 @@ pub fn recover_signer(entry: &BroadcastFeedMessage, chain_id: u64) -> anyhow::Re
 
 pub fn decode_base64_or_hex(raw: &str) -> anyhow::Result<Vec<u8>> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("0x") {
-        return Ok(hex::decode(&trimmed[2..])?);
+    if let Some(hex_body) = trimmed.strip_prefix("0x") {
+        return Ok(hex::decode(hex_body)?);
     }
     // Attempt standard base64 decoding
     base64::engine::general_purpose::STANDARD
@@ -238,6 +266,8 @@ pub fn parse_feed_frame(payload: &[u8]) -> anyhow::Result<Vec<DecodedFeedBlock>>
             timestamp: header.timestamp.unwrap_or(0),
             delayed_messages_read: feed_msg.message.delayed_messages_read.unwrap_or(0),
             transactions: tx_hashes,
+            observed_at: Instant::now(),
+            observed_unix_ns: crate::transport::execution::unix_now_ns(),
         });
     }
 
@@ -253,7 +283,8 @@ pub fn decode_l2_message(payload: &[u8], depth: usize) -> anyhow::Result<Vec<Str
     let decompressed_payload;
     let data = if payload.len() > 1 && payload[0] == 0x01 {
         let mut decompressed = Vec::new();
-        brotli::Decompressor::new(&payload[1..], 4096).read_to_end(&mut decompressed)
+        brotli::Decompressor::new(&payload[1..], 4096)
+            .read_to_end(&mut decompressed)
             .map_err(|e| anyhow::anyhow!("Brotli decompression error: {e}"))?;
         decompressed_payload = decompressed;
         &decompressed_payload[..]
@@ -322,13 +353,17 @@ mod tests {
     #[test]
     fn test_verified_message_signature_recovery() {
         let content = include_str!("../../tests/fixtures/verified_message.json");
-        let msg: BroadcastFeedMessage = serde_json::from_str(content).expect("Should parse message");
+        let msg: BroadcastFeedMessage =
+            serde_json::from_str(content).expect("Should parse message");
 
-        let expected_signer = Address::from_str("0xDaa526086787d9DEbE1D7F3FFdb1fE50cf8687F4")
-            .expect("Valid address");
+        let expected_signer =
+            Address::from_str("0xDaa526086787d9DEbE1D7F3FFdb1fE50cf8687F4").expect("Valid address");
 
         let recovered = recover_signer(&msg, MAINNET_CHAIN_ID).expect("Should recover signer");
-        assert_eq!(recovered, expected_signer, "Recovered signer must match SequencerInbox BatchPoster!");
+        assert_eq!(
+            recovered, expected_signer,
+            "Recovered signer must match SequencerInbox BatchPoster!"
+        );
     }
 
     #[test]
@@ -339,8 +374,14 @@ mod tests {
         let blocks = parse_feed_frame(frame_json.as_bytes()).expect("Should parse frame");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].sequence_number, 20842309);
-        assert_eq!(blocks[0].block_hash, "0x665fa5e651d0c66da7978cf5a07b751c71589472fa7b13508a36f9edf9ef3911");
+        assert_eq!(
+            blocks[0].block_hash,
+            "0x665fa5e651d0c66da7978cf5a07b751c71589472fa7b13508a36f9edf9ef3911"
+        );
         assert_eq!(blocks[0].delayed_messages_read, 68519);
-        assert!(!blocks[0].transactions.is_empty(), "Must decode transactions in batch");
+        assert!(
+            !blocks[0].transactions.is_empty(),
+            "Must decode transactions in batch"
+        );
     }
 }

@@ -12,7 +12,10 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 #[derive(Parser)]
 #[command(name = "robinhood-mint-bot")]
@@ -118,6 +121,21 @@ enum CalibrateMode {
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         offsets: Option<Vec<i64>>,
     },
+
+    /// Zero-gas A/B test of last-byte TLS pre-staging against the live Envoy ingress
+    Prestage {
+        #[arg(short, long, default_value = "config.toml")]
+        config: PathBuf,
+        /// How many milliseconds before the target instant the prefix is pushed.
+        #[arg(long, default_value_t = 25)]
+        lead_ms: u64,
+        /// Number of interleaved A/B pairs (each pair = 2 scheduled sends).
+        #[arg(long, default_value_t = 50)]
+        pairs: usize,
+        /// Offset from the whole-second boundary used to reproduce ingress storms.
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0)]
+        offset_ms: i64,
+    },
 }
 
 #[tokio::main]
@@ -208,6 +226,14 @@ async fn main() -> anyhow::Result<()> {
             }) => {
                 calibrate::calibrate_probe(&config, probes, probe_offsets).await?;
             }
+            Some(CalibrateMode::Prestage {
+                config,
+                lead_ms,
+                pairs,
+                offset_ms,
+            }) => {
+                calibrate::calibrate_prestage(&config, lead_ms, pairs, offset_ms).await?;
+            }
             None => {
                 calibrate::calibrate_probe(&config, probes, offsets).await?;
             }
@@ -244,12 +270,263 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Prints the chrony system-time offset and warns when a wall-clock step could
+/// invalidate a sub-millisecond S* calibration. Linux only; a no-op on macOS.
+fn warn_clock_offset() {
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("chronyc")
+            .arg("tracking")
+            .output();
+        if let Ok(output) = output {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if !line.trim_start().starts_with("System time") {
+                    continue;
+                }
+                println!("🕒 {line}");
+                if let Some(rest) = line.split(':').nth(1) {
+                    let secs = rest
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<f64>().ok());
+                    if let Some(secs) = secs {
+                        let ms = secs * 1000.0;
+                        if ms.abs() > 2.0 {
+                            println!(
+                                "🚨 Clock offset {ms:+.3} ms exceeds 2 ms. Recalibrate S* or fix chrony before racing."
+                            );
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// `(send_start, send_done, flush_done)` captured inside the firing worker.
+type FireTimings = (Instant, Instant, Instant);
+
+/// Outcome returned by a warm firing worker thread: the TLS stream (for the
+/// post-fire response drain) plus the write timings (or the failure reason).
+struct WorkerOutcome {
+    stream: TlsStream<TcpStream>,
+    result: anyhow::Result<FireTimings>,
+}
+
+/// Result forwarded from a bridge thread. Keeps a panicking worker from
+/// wedging the oneshot channel (which would hang the whole race).
+enum FireOutcome {
+    Fired(Box<WorkerOutcome>),
+    Panicked(String),
+}
+
+/// Resolves the primary/fallback ingress endpoints, canonicalizing bare IPs to
+/// `ip:443` and refusing to silently collapse Dual-Fire onto a single IP.
+async fn resolve_ingress_pair(
+    cfg: &config::Config,
+) -> anyhow::Result<(
+    (String, std::net::SocketAddr),
+    Option<(String, std::net::SocketAddr)>,
+)> {
+    let primary = transport::socket::resolve_pinned_or_dns(
+        &cfg.network.sequencer_domain,
+        cfg.network.selected_ingress_ip.as_deref(),
+    )
+    .await?;
+    if cfg.network.selected_ingress_ip.is_none() {
+        println!(
+            "  No selected_ingress_ip configured. Resolved primary via DNS: {}",
+            primary.0
+        );
+    }
+
+    let fallback = match cfg.network.fallback_ingress_ip.as_deref() {
+        Some(raw) => {
+            let endpoint =
+                transport::socket::resolve_pinned_or_dns(&cfg.network.sequencer_domain, Some(raw))
+                    .await?;
+            if endpoint.1 == primary.1 {
+                println!(
+                    "  ⚠️ fallback_ingress_ip equals selected_ingress_ip ({}). Dual-Fire is degraded to a single IP; run 'benchmark' and pin a second Envoy IP.",
+                    endpoint.0
+                );
+                None
+            } else {
+                Some(endpoint)
+            }
+        }
+        None => {
+            println!(
+                "  ⚠️ fallback_ingress_ip is not configured. Dual-Fire will hit the SAME IP as primary; run 'benchmark' and pin a second Envoy IP."
+            );
+            None
+        }
+    };
+
+    Ok((primary, fallback))
+}
+
+/// Warm firing worker. Owns its socket end-to-end: sleeps, spins, optionally
+/// pre-stages the TLS record prefix and pushes the final byte, all on one
+/// isolated core with strictly sequential writes (no fd sharing, no XPS races).
+#[allow(clippy::too_many_arguments)]
+fn spawn_firing_worker(
+    name: &'static str,
+    core_id: usize,
+    fifo_priority: Option<i32>,
+    mut stream: TlsStream<TcpStream>,
+    prepared: Option<transport::prepared_tls::PreparedRecord>,
+    poisoned: bool,
+    payload: Arc<[u8]>,
+    prestage_lead_ms: u64,
+    spin_lead_ms: u64,
+    target: Arc<transport::execution::AlignedAtomicU64>,
+    armed: Arc<transport::execution::AlignedAtomicBool>,
+) -> anyhow::Result<std::thread::JoinHandle<WorkerOutcome>> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            if poisoned {
+                return WorkerOutcome {
+                    stream,
+                    result: Err(anyhow::anyhow!(
+                        "{name} TLS stream was poisoned during pre-encryption; refusing to send a desynchronized record"
+                    )),
+                };
+            }
+
+            transport::execution::pin_thread_to_core(core_id);
+            if let Some(prio) = fifo_priority {
+                transport::execution::set_realtime_fifo(prio);
+            }
+
+            let armed_deadline = Instant::now() + Duration::from_secs(10);
+            while !armed.load(Ordering::Acquire) {
+                if Instant::now() >= armed_deadline {
+                    return WorkerOutcome {
+                        stream,
+                        result: Err(anyhow::anyhow!(
+                            "{name} was not armed within 10s; aborting bounded realtime wait"
+                        )),
+                    };
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+
+            let target_unix_ns = target.load(Ordering::Acquire);
+            if target_unix_ns == 0 {
+                return WorkerOutcome {
+                    stream,
+                    result: Err(anyhow::anyhow!("{name} fire target was never published")),
+                };
+            }
+
+            let now_unix_ns = transport::execution::unix_now_ns();
+            if target_unix_ns > now_unix_ns + 120_000_000_000 {
+                return WorkerOutcome {
+                    stream,
+                    result: Err(anyhow::anyhow!(
+                        "{name} fire target is more than 120s in the future; check clock sync"
+                    )),
+                };
+            }
+            let target_instant =
+                Instant::now() + Duration::from_nanos(target_unix_ns.saturating_sub(now_unix_ns));
+
+            #[cfg(unix)]
+            let fd = {
+                use std::os::fd::AsRawFd;
+                stream.get_ref().0.as_raw_fd()
+            };
+            let spin_precision = Duration::from_millis(spin_lead_ms.max(1));
+
+            if let Some(prepared) = prepared {
+                let lead = Duration::from_millis(prestage_lead_ms);
+                let can_prestage = prestage_lead_ms > 0
+                    && target_instant > Instant::now() + lead + Duration::from_millis(2);
+
+                if can_prestage {
+                    let prestage_instant = target_instant - lead;
+                    // The prefix does not need microsecond accuracy; the final
+                    // byte does. Never sleep between the prefix and the last byte:
+                    // a nanosleep overshoot on a virtualized core would miss T.
+                    transport::execution::sleep_then_spin_until(
+                        prestage_instant,
+                        Duration::from_millis(2),
+                    );
+                    let (prefix, last_byte) = prepared.split_last_byte();
+                    #[cfg(unix)]
+                    if let Err(e) = transport::execution::raw_send_all(
+                        fd,
+                        prefix,
+                        Instant::now() + Duration::from_millis(200),
+                    ) {
+                        return WorkerOutcome {
+                            stream,
+                            result: Err(anyhow::anyhow!(
+                                "{name} pre-stage prefix send failed: {e}"
+                            )),
+                        };
+                    }
+                    transport::execution::sleep_then_spin_until(
+                        target_instant,
+                        spin_precision,
+                    );
+                    #[cfg(unix)]
+                    {
+                        let result = transport::execution::raw_send_all(
+                            fd,
+                            last_byte,
+                            Instant::now() + Duration::from_millis(500),
+                        )
+                        .map(|(start, complete)| (start, complete, complete));
+                        return WorkerOutcome { stream, result };
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (prefix, last_byte);
+                    }
+                }
+
+                transport::execution::sleep_then_spin_until(
+                    target_instant,
+                    spin_precision,
+                );
+                #[cfg(unix)]
+                {
+                    let result = transport::execution::raw_send_all(
+                        fd,
+                        &prepared.bytes,
+                        Instant::now() + Duration::from_millis(500),
+                    )
+                    .map(|(start, complete)| (start, complete, complete));
+                    return WorkerOutcome { stream, result };
+                }
+            }
+
+            // Classic TLS state-machine path (TLS 1.2, pre-encryption refused,
+            // or a socket that was reconnected after the warmup probe).
+            transport::execution::sleep_then_spin_until(target_instant, spin_precision);
+            let result = transport::execution::fast_write_and_flush(
+                &mut stream,
+                &payload,
+                Duration::from_millis(500),
+            );
+            WorkerOutcome { stream, result }
+        })
+        .map_err(|e| anyhow::anyhow!("Failed to spawn {name}: {e}"))
+}
+
 async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     println!("\n========================================================");
     println!("🏁 STARTING PRODUCTION MINT RACE (5-STAGE VERIFICATION)");
     println!("========================================================");
 
     let cfg = config::Config::load(config_path)?;
+    warn_clock_offset();
 
     // 0. Pin coordinator thread to Core 0 (or distinct from primary/fallback worker cores)
     // to eliminate Core Starvation / OS thread migration during the hot trigger window
@@ -291,72 +568,86 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     let mut calib_samples = 0;
 
     let calib_file = Path::new("calibration.json");
-    if calib_file.exists() {
-        if let Ok(content) = std::fs::read_to_string(calib_file) {
-            if let Ok(calib) = serde_json::from_str::<calibrate::CalibrationArtifact>(&content) {
-                let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-                let age_secs = now_secs.saturating_sub(calib.generated_at_secs);
-                let is_fresh = age_secs < 86400; // < 24 hours
-                let matches_chain = calib.chain_id == cfg.network.chain_id;
-                let matches_domain = calib
-                    .sequencer_domain
-                    .eq_ignore_ascii_case(&cfg.network.sequencer_domain);
-                let matches_feed = calib
-                    .feed_ws_url
-                    .eq_ignore_ascii_case(&cfg.network.sequencer_feed_ws);
+    if calib_file.exists()
+        && let Ok(content) = std::fs::read_to_string(calib_file)
+        && let Ok(calib) = serde_json::from_str::<calibrate::CalibrationArtifact>(&content)
+    {
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let age_secs = now_secs.saturating_sub(calib.generated_at_secs);
+        let is_fresh = age_secs < 86400; // < 24 hours
+        let matches_chain = calib.chain_id == cfg.network.chain_id;
+        let matches_domain = calib
+            .sequencer_domain
+            .eq_ignore_ascii_case(&cfg.network.sequencer_domain);
+        let matches_feed = calib
+            .feed_ws_url
+            .eq_ignore_ascii_case(&cfg.network.sequencer_feed_ws);
+        let artifact_ingress = config::normalize_ingress_endpoint(&calib.resolved_ingress_ip);
+        let config_ingress = cfg.network.selected_ingress_ip.clone();
+        let matches_ingress = match (&artifact_ingress, &config_ingress) {
+            (Some(a), Some(c)) => a.eq_ignore_ascii_case(c),
+            _ => true,
+        };
 
-                if is_fresh && matches_chain && matches_domain && matches_feed {
-                    submission_offset_ms = calib.optimal_offset_ms;
-                    calib_p_rank0 = calib.p_rank0_given_feed;
-                    calib_samples = calib.total_attempts;
-                    calibration_source = format!(
-                        "calibration.json (age: {}s, P(win): {:.1}%, P(r0|feed): {:.1}%)",
-                        age_secs,
-                        calib.p_overall_win * 100.0,
-                        calib.p_rank0_given_feed * 100.0
-                    );
+        if is_fresh && matches_chain && matches_domain && matches_feed && matches_ingress {
+            submission_offset_ms = calib.optimal_offset_ms;
+            calib_p_rank0 = calib.p_rank0_given_feed;
+            calib_samples = calib.total_attempts;
+            calibration_source = format!(
+                "calibration.json (age: {}s, P(win): {:.1}%, P(r0|feed): {:.1}%)",
+                age_secs,
+                calib.p_overall_win * 100.0,
+                calib.p_rank0_given_feed * 100.0
+            );
 
-                    println!("\n📊 AUTO-LOADED CALIBRATION ARTIFACT (calibration.json):");
-                    println!("  Artifact Age:            {age_secs}s (< 24h fresh)");
-                    println!("  Artifact Random Seed:    {}", calib.random_seed);
-                    println!("  Ingress Route:           {}", calib.resolved_ingress_ip);
-                    println!(
-                        "  Optimal Offset (S*):     {:>+4} ms",
-                        calib.optimal_offset_ms
-                    );
-                    println!(
-                        "  P(Overall Win) at S*:    {:.1}%",
-                        calib.p_overall_win * 100.0
-                    );
-                    println!(
-                        "  P(Rank0|Feed) at S*:     {:.1}%",
-                        calib.p_rank0_given_feed * 100.0
-                    );
-                    println!(
-                        "  P(Ingress Accept) at S*: {:.1}%",
-                        calib.p_accepted * 100.0
-                    );
-                    println!("  Total Probe Trials:      {}", calib.total_attempts);
-                    println!(
-                        "  -> Overriding submission offset: {} ms -> {} ms\n",
-                        cfg.timing.submission_offset_ms, submission_offset_ms
-                    );
-                } else if !matches_chain || !matches_domain || !matches_feed {
-                    println!(
-                        "\n⚠️ Ignored calibration.json: Configuration mismatch (chain: {}/{}, domain: {}/{}, feed: {}/{})",
-                        calib.chain_id,
-                        cfg.network.chain_id,
-                        calib.sequencer_domain,
-                        cfg.network.sequencer_domain,
-                        calib.feed_ws_url,
-                        cfg.network.sequencer_feed_ws
-                    );
-                } else {
-                    println!(
-                        "\n⚠️ Ignored calibration.json: Artifact is stale ({age_secs}s old >= 24h). Using config.toml offset."
-                    );
-                }
+            println!("\n📊 AUTO-LOADED CALIBRATION ARTIFACT (calibration.json):");
+            println!("  Artifact Age:            {age_secs}s (< 24h fresh)");
+            println!("  Artifact Random Seed:    {}", calib.random_seed);
+            println!("  Ingress Route:           {}", calib.resolved_ingress_ip);
+            println!(
+                "  Optimal Offset (S*):     {:>+4} ms",
+                calib.optimal_offset_ms
+            );
+            println!(
+                "  P(Overall Win) at S*:    {:.1}%",
+                calib.p_overall_win * 100.0
+            );
+            println!(
+                "  P(Rank0|Feed) at S*:     {:.1}%",
+                calib.p_rank0_given_feed * 100.0
+            );
+            println!(
+                "  P(Ingress Accept) at S*: {:.1}%",
+                calib.p_accepted * 100.0
+            );
+            println!("  Total Probe Trials:      {}", calib.total_attempts);
+            if let Some(edge) = calib.optimal_edge_offset_ms {
+                println!("  Optimal Edge Offset:     {edge:+.2} ms after t_obs(prev block)");
             }
+            println!(
+                "  -> Overriding submission offset: {} ms -> {} ms\n",
+                cfg.timing.submission_offset_ms, submission_offset_ms
+            );
+        } else if !matches_ingress {
+            println!(
+                "\n⚠️ Ignored calibration.json: ingress route mismatch (artifact {} vs config {}). Re-run 'calibrate probe' on the pinned IP.",
+                calib.resolved_ingress_ip,
+                config_ingress.unwrap_or_else(|| "<dns>".to_string())
+            );
+        } else if !matches_chain || !matches_domain || !matches_feed {
+            println!(
+                "\n⚠️ Ignored calibration.json: Configuration mismatch (chain: {}/{}, domain: {}/{}, feed: {}/{})",
+                calib.chain_id,
+                cfg.network.chain_id,
+                calib.sequencer_domain,
+                cfg.network.sequencer_domain,
+                calib.feed_ws_url,
+                cfg.network.sequencer_feed_ws
+            );
+        } else {
+            println!(
+                "\n⚠️ Ignored calibration.json: Artifact is stale ({age_secs}s old >= 24h). Using config.toml offset."
+            );
         }
     }
 
@@ -366,6 +657,9 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     } else {
         recon_data.start_time
     };
+
+    let static_target_unix_ns =
+        ((target_ts as i64 * 1_000_000_000) + (submission_offset_ms * 1_000_000)) as u64;
 
     println!("🎯 TARGET LAUNCH PARAMETERS:");
     println!("  Target Timestamp:        {target_ts}");
@@ -380,6 +674,22 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     println!("  Primary CPU Core:        {}", cfg.timing.primary_core_id);
     println!("  Fallback CPU Core:       {}", cfg.timing.fallback_core_id);
     println!("  Dual-Fire Enabled:       {}", cfg.timing.enable_dual_fire);
+    println!("  Phase Mode:              {}", cfg.timing.phase_mode);
+    println!(
+        "  Phase Delta Edge:        {}",
+        cfg.timing
+            .phase_delta_edge_ms
+            .map(|v| format!("{v:+.2} ms"))
+            .unwrap_or_else(|| "not calibrated (adjust disabled)".to_string())
+    );
+    println!(
+        "  Pre-Stage Lead:          {} ms",
+        cfg.timing.prestage_lead_ms
+    );
+    println!(
+        "  SCHED_FIFO:              {} (priority {})",
+        cfg.timing.enable_sched_fifo, cfg.timing.sched_fifo_priority
+    );
 
     // 3. Pre-flight Gas & Nonce calculation
     let nonce = provider.get_transaction_count(wallet_addr).await?;
@@ -429,8 +739,97 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         prepared_tx.http_payload.len()
     );
 
-    // 5. Pre-flight wait: If drop starts more than 5 seconds in the future, sleep BEFORE opening sockets!
-    // This protects the sockets from Envoy's idle_timeout (30-60s) which would otherwise disconnect or poison them.
+    let payload_arc: Arc<[u8]> = Arc::from(prepared_tx.http_payload.clone().into_boxed_slice());
+
+    // 5. Connect the live feed EARLY (T - 15s). The phase tracker needs a full
+    // drift cycle (~4s) before the target second; connecting at T-5s leaves
+    // barely 2s after backlog replay.
+    let now_sec = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    if target_ts > now_sec + 15 {
+        let sleep_before_feed = Duration::from_secs(target_ts - now_sec - 15);
+        println!(
+            "⏳ Drop starts in {}s. Sleeping for {:?} before connecting the live feed...",
+            target_ts - now_sec,
+            sleep_before_feed
+        );
+        tokio::time::sleep(sleep_before_feed).await;
+    }
+
+    println!(
+        "\n📡 CONNECTING LIVE SEQUENCER FEED SESSION EARLY (PHASE TRACKER + STAGE 3 OBSERVER)..."
+    );
+    println!(
+        "  Feed WebSocket:          {}",
+        cfg.network.sequencer_feed_ws
+    );
+    println!(
+        "  Expected Signer:         {}",
+        cfg.network.sequencer_signer_address
+    );
+    let feed_connect_budget = target_ts
+        .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+        .saturating_sub(6)
+        .clamp(2, 30);
+    let feed_session = match transport::feed_session::FeedSession::connect_with_budget(
+        &cfg.network.sequencer_feed_ws,
+        cfg.network.chain_id,
+        cfg.network.sequencer_signer_address,
+        Duration::from_secs(feed_connect_budget),
+    )
+    .await
+    {
+        Ok(session) => Some(session),
+        Err(e) => {
+            println!("  ⚠️ Feed connect failed: {e}. Phase tracker disabled; firing on static S*.");
+            None
+        }
+    };
+
+    let feed_rx = if let Some(ref session) = feed_session {
+        println!("  Tracking Target Hash:    {}", prepared_tx.tx_hash);
+        Some(session.subscribe_tx(&prepared_tx.tx_hash).await)
+    } else {
+        None
+    };
+
+    // Dedicated phase-tracker thread pinned to the coordinator core. It only
+    // reads the broadcast feed and pushes samples; it never touches the hot path.
+    let phase_state = Arc::new(std::sync::Mutex::new(transport::phase::PhaseTracker::new(
+        Duration::from_secs(10),
+    )));
+    let phase_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let phase_thread = if let Some(ref session) = feed_session {
+        let mut block_rx = session.subscribe_blocks();
+        let state = Arc::clone(&phase_state);
+        let stop = Arc::clone(&phase_stop);
+        std::thread::Builder::new()
+            .name("feed-phase-tracker".into())
+            .spawn(move || {
+                transport::execution::pin_thread_to_core(coord_core);
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match block_rx.blocking_recv() {
+                        Ok(block) => {
+                            if let Ok(mut tracker) = state.lock() {
+                                tracker.push_block(&block);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("Phase tracker lagged by {n} block(s)");
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
+
+    // 6. Pre-flight wait: if the drop is more than 5s away, sleep BEFORE opening
+    // sockets. This protects them from Envoy's idle_timeout (30-60s).
     let now_sec = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     if target_ts > now_sec + 5 {
         let sleep_before_warmup = Duration::from_secs(target_ts - now_sec - 5);
@@ -442,83 +841,48 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         tokio::time::sleep(sleep_before_warmup).await;
     }
 
-    // 6. Pre-warm Ingress TCP/TLS Connections at T - 5s
+    // 7. Pre-warm Ingress TCP/TLS Connections at T - 5s
     println!("\n⚡ CONNECTING DIRECT SEQUENCER INGRESS SOCKETS (T - 5s)...");
     let tls_config = transport::socket::create_tls_config()?;
-    let (target_ingress_ip, target_socket_addr) = if let Some(ref ip) =
-        cfg.network.selected_ingress_ip
-    {
-        if let Ok(addr) = ip.parse() {
-            (ip.clone(), addr)
-        } else {
-            println!(
-                "  ⚠️ WARNING: selected_ingress_ip '{}' is not a valid IP address. Falling back to DNS resolution.",
-                ip
-            );
-            let ips =
-                transport::socket::resolve_domain_ips(&cfg.network.sequencer_domain, 443).await?;
-            let ip_addr = ips
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("No IP resolved for domain"))?;
-            (ip_addr.ip().to_string(), ip_addr)
-        }
-    } else {
-        println!("  No selected_ingress_ip configured. Resolving via DNS...");
-        let ips = transport::socket::resolve_domain_ips(&cfg.network.sequencer_domain, 443).await?;
-        let ip_addr = ips
-            .first()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("No IP resolved for domain"))?;
-        (ip_addr.ip().to_string(), ip_addr)
-    };
+    let ((primary_ingress, primary_addr), fallback_endpoint) = resolve_ingress_pair(&cfg).await?;
 
     let mut primary_stream = transport::socket::connect_tls_to_addr(
         &cfg.network.sequencer_domain,
-        target_socket_addr,
+        primary_addr,
         Arc::clone(&tls_config),
     )
     .await?;
     println!(
-        "  ✅ Primary Ingress Socket deterministically connected to {target_socket_addr} ({target_ingress_ip}) (ALPN http/1.1)"
+        "  ✅ Primary Ingress Socket deterministically connected to {primary_addr} ({primary_ingress}) (ALPN http/1.1)"
     );
 
     let mut fallback_stream = if cfg.timing.enable_dual_fire {
+        let fallback_addr = fallback_endpoint
+            .as_ref()
+            .map(|(_, addr)| *addr)
+            .unwrap_or(primary_addr);
         let stream = transport::socket::connect_tls_to_addr(
             &cfg.network.sequencer_domain,
-            target_socket_addr,
+            fallback_addr,
             Arc::clone(&tls_config),
         )
         .await
         .ok();
         if stream.is_some() {
-            println!("  ✅ Fallback Ingress Socket connected for Dual-Fire");
+            println!(
+                "  ✅ Fallback Ingress Socket connected for Dual-Fire to {fallback_addr} ({})",
+                fallback_endpoint
+                    .as_ref()
+                    .map(|(label, _)| label.as_str())
+                    .unwrap_or("same IP as primary")
+            );
         }
         stream
     } else {
         None
     };
 
-    // 7. Connect Persistent Feed Session & Pre-register Observer
-    println!("\n📡 CONNECTING LIVE SEQUENCER FEED SESSION (STAGE 3 OBSERVER)...");
-    println!(
-        "  Feed WebSocket:          {}",
-        cfg.network.sequencer_feed_ws
-    );
-    println!(
-        "  Expected Signer:         {}",
-        cfg.network.sequencer_signer_address
-    );
-    let feed_session = transport::feed_session::FeedSession::connect(
-        &cfg.network.sequencer_feed_ws,
-        cfg.network.chain_id,
-        cfg.network.sequencer_signer_address,
-    )
-    .await?;
-    println!("  Tracking Target Hash:    {}", prepared_tx.tx_hash);
-    let feed_rx = feed_session.subscribe_tx(&prepared_tx.tx_hash).await;
-
-    // Pre-fire safe socket verification at T - 4s (using eth_sendRawTransaction "0x00")
+    // 8. Pre-fire safe socket verification at T - 4s (using eth_sendRawTransaction "0x00")
     println!("🔥 Executing safe socket pre-warming at T - 4s (eth_sendRawTransaction '0x00')...");
     let warmup_probe = signer::format_raw_json_rpc_post(
         &cfg.network.sequencer_domain,
@@ -552,140 +916,340 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     }
     println!("✨ Channels verified and clear by T - 3s (zero socket traffic until fire trigger)");
 
-    // Pre-spawn Warm Worker Threads on Cold Path (T - 3s)
-    let payload_arc: Arc<[u8]> = Arc::from(prepared_tx.http_payload.into_boxed_slice());
-    let payload_primary = Arc::clone(&payload_arc);
-    let core_primary = cfg.timing.primary_core_id;
-    let core_fallback = cfg.timing.fallback_core_id;
-
-    let armed = Arc::new(transport::execution::AlignedAtomicBool::new(false));
-    let trigger = Arc::new(transport::execution::AlignedAtomicBool::new(false));
-
-    let (tx_primary, rx_primary) = tokio::sync::oneshot::channel();
-    let (tx_fallback, rx_fallback) = tokio::sync::oneshot::channel();
-
-    let armed_pri = Arc::clone(&armed);
-    let trigger_pri = Arc::clone(&trigger);
-
-    std::thread::Builder::new()
-        .name("hft-worker-primary".into())
-        .spawn(move || {
-            transport::execution::pin_thread_to_core(core_primary);
-            // Cold path wait until arming phase (T - spin_lead_time_ms)
-            while !armed_pri.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            // Hot spin-wait on 64-byte aligned atomic flag (zero vDSO / clock overhead)
-            while !trigger_pri.load(std::sync::atomic::Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            let res = transport::execution::fast_write_and_flush(
-                &mut primary_stream,
-                &payload_primary,
-                Duration::from_millis(500),
+    // 9. Pre-encrypt the exact HTTP request into one TLS 1.3 record on the cold
+    // path. Zero crypto, zero allocation and zero state-machine work at fire time.
+    let mut primary_poisoned = false;
+    let primary_prepared = match transport::prepared_tls::preencrypt_request(
+        &mut primary_stream,
+        &payload_arc,
+    ) {
+        transport::prepared_tls::PreEncryptOutcome::Ready(record) => {
+            println!(
+                "  🔐 Primary request pre-encrypted into one TLS 1.3 record ({} bytes)",
+                record.len()
             );
-            let _ = tx_primary.send((primary_stream, res));
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to spawn warm primary firing OS thread: {e}"))?;
-    println!("  🔥 Primary OS worker thread warm & pinned to CPU core {core_primary} (awaiting trigger)");
-
-    let fallback_spawned = if let Some(mut fallback_s) = fallback_stream {
-        let armed_fb = Arc::clone(&armed);
-        let trigger_fb = Arc::clone(&trigger);
-        let payload_fb = Arc::clone(&payload_arc);
-
-        std::thread::Builder::new()
-            .name("hft-worker-fallback".into())
-            .spawn(move || {
-                transport::execution::pin_thread_to_core(core_fallback);
-                while !armed_fb.load(std::sync::atomic::Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                while !trigger_fb.load(std::sync::atomic::Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                let res = transport::execution::fast_write_and_flush(
-                    &mut fallback_s,
-                    &payload_fb,
-                    Duration::from_millis(500),
+            Some(record)
+        }
+        transport::prepared_tls::PreEncryptOutcome::Fallback(reason) => {
+            println!(
+                "  ℹ️ Primary pre-encryption skipped ({reason}); using state-machine write path"
+            );
+            None
+        }
+        transport::prepared_tls::PreEncryptOutcome::Poisoned(e) => {
+            // The rustls sequence number already advanced; firing a classic
+            // record on this stream would desynchronize it.
+            println!(
+                "  🚨 Primary pre-encryption poisoned the TLS stream ({e}); this socket will not fire"
+            );
+            primary_poisoned = true;
+            None
+        }
+    };
+    let mut fallback_poisoned = false;
+    let fallback_prepared = match fallback_stream.as_mut() {
+        Some(stream) => match transport::prepared_tls::preencrypt_request(stream, &payload_arc) {
+            transport::prepared_tls::PreEncryptOutcome::Ready(record) => {
+                println!(
+                    "  🔐 Fallback request pre-encrypted into one TLS 1.3 record ({} bytes)",
+                    record.len()
                 );
-                let _ = tx_fallback.send((fallback_s, res));
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to spawn warm fallback firing OS thread: {e}"))?;
-        println!("  🔥 Fallback OS worker thread warm & pinned to CPU core {core_fallback} (awaiting trigger)");
-        true
-    } else {
-        false
+                Some(record)
+            }
+            transport::prepared_tls::PreEncryptOutcome::Fallback(reason) => {
+                println!(
+                    "  ℹ️ Fallback pre-encryption skipped ({reason}); using state-machine write path"
+                );
+                None
+            }
+            transport::prepared_tls::PreEncryptOutcome::Poisoned(e) => {
+                println!(
+                    "  🚨 Fallback pre-encryption poisoned the TLS stream ({e}); this socket will not fire"
+                );
+                fallback_poisoned = true;
+                None
+            }
+        },
+        None => None,
     };
 
-    let target_unix_ns = ((target_ts as i64 * 1_000_000_000) + (submission_offset_ms * 1_000_000)) as u64;
-    let now_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    let wait_ns = target_unix_ns.saturating_sub(now_unix_ns);
-
-    println!("\n⏱️ NANOSECOND TIMING SCHEDULE:");
-    println!("  Current Time (Unix ns):  {now_unix_ns} ns");
-    println!("  Scheduled Target (ns):   {target_unix_ns} ns (Offset: {:+}ms)", submission_offset_ms);
-    println!(
-        "  Time Remaining:          {:.3} ms ({:.2}s)",
-        wait_ns as f64 / 1_000_000.0,
-        wait_ns as f64 / 1_000_000_000.0
-    );
-
-    let spin_lead_ns = (cfg.timing.spin_lead_time_ms as u64) * 1_000_000;
-    // Arm workers 100ms before spin-lead to guarantee they wake up from sleep(1ms) well before trigger
-    let arm_lead_ns = spin_lead_ns + 100_000_000;
-
-    if target_unix_ns > now_unix_ns + arm_lead_ns {
-        let coarse_sleep = Duration::from_nanos(target_unix_ns - now_unix_ns - arm_lead_ns);
-        println!("  Sleeping coarsely for {:?} before arming worker cores...", coarse_sleep);
-        tokio::time::sleep(coarse_sleep).await;
+    if primary_poisoned && (fallback_stream.is_none() || fallback_poisoned) {
+        anyhow::bail!(
+            "Pre-encryption poisoned every armed ingress stream; refusing to fire a desynchronized TLS record"
+        );
     }
 
-    // =========================================================================
-    // STAGE 1: TRANSPORT SUBMISSION (PARALLEL DUAL-FIRE ENGINE)
-    // =========================================================================
-    println!("\n🚀 [STAGE 1/5] ARMING WORKERS & FIRING TRANSACTION VIA ATOMIC TRIGGER...");
-    // 1. Arm worker threads early: guarantees wake-up from sleep(1ms) and hot spin entry
-    armed.store(true, std::sync::atomic::Ordering::Release);
-
-    // 2. Coarse sleep the remaining window until spin_lead_ns before target
-    let now_after_arm = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    if target_unix_ns > now_after_arm + spin_lead_ns {
-        let pre_spin_sleep = Duration::from_nanos(target_unix_ns - now_after_arm - spin_lead_ns);
-        tokio::time::sleep(pre_spin_sleep).await;
-    }
-
-    // Crucial HFT fix: Tokio work-stealing scheduler can resume the task on an arbitrary thread.
-    // Explicitly pin the active thread to coord_core (Core 0) right before the hot spin-loop.
-    transport::execution::pin_thread_to_core(coord_core);
-
-    // 3. Precision spin-wait on target instant (coordinator on Core 0)
-    let now_before_spin = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-    if target_unix_ns > now_before_spin {
-        let target_inst = Instant::now() + Duration::from_nanos(target_unix_ns - now_before_spin);
-        while Instant::now() < target_inst {
-            std::hint::spin_loop();
-        }
-    }
-
-    // 4. ZERO-COST TRIGGER: flips 64-byte aligned atomic line; pre-warmed workers fire in 15-30 ns!
-    trigger.store(true, std::sync::atomic::Ordering::Release);
-
-    let (mut primary_stream, primary_res) = rx_primary
-        .await
-        .map_err(|_| anyhow::anyhow!("Primary firing thread panicked"))?;
-
-    let mut fallback_tuple = if fallback_spawned {
-        rx_fallback.await.ok()
+    // 10. Pre-spawn warm worker threads on the cold path.
+    let payload_primary = Arc::clone(&payload_arc);
+    let payload_fallback = Arc::clone(&payload_arc);
+    let core_primary = cfg.timing.primary_core_id;
+    let core_fallback = cfg.timing.fallback_core_id;
+    let fifo_priority = if cfg.timing.enable_sched_fifo {
+        Some(cfg.timing.sched_fifo_priority)
     } else {
         None
     };
 
+    let armed = Arc::new(transport::execution::AlignedAtomicBool::new(false));
+    let target_atomic = Arc::new(transport::execution::AlignedAtomicU64::new(0));
+    let (tx_primary, rx_primary) = tokio::sync::oneshot::channel();
+    let (tx_fallback, rx_fallback) = tokio::sync::oneshot::channel();
+
+    let primary_handle = spawn_firing_worker(
+        "hft-worker-primary",
+        core_primary,
+        fifo_priority,
+        primary_stream,
+        primary_prepared,
+        primary_poisoned,
+        payload_primary,
+        cfg.timing.prestage_lead_ms,
+        cfg.timing.spin_lead_time_ms,
+        Arc::clone(&target_atomic),
+        Arc::clone(&armed),
+    )?;
+    println!(
+        "  🔥 Primary OS worker thread warm & pinned to CPU core {core_primary} (self-timed, no coordinator spin)"
+    );
+
+    let fallback_handle = if let Some(fallback_s) = fallback_stream {
+        let handle = spawn_firing_worker(
+            "hft-worker-fallback",
+            core_fallback,
+            fifo_priority,
+            fallback_s,
+            fallback_prepared,
+            fallback_poisoned,
+            payload_fallback,
+            0, // never pre-stage the insurance shot
+            cfg.timing.spin_lead_time_ms,
+            Arc::clone(&target_atomic),
+            Arc::clone(&armed),
+        )?;
+        println!(
+            "  🔥 Fallback OS worker thread warm & pinned to CPU core {core_fallback} (self-timed, full-record shot)"
+        );
+        Some(handle)
+    } else {
+        None
+    };
+    let fallback_spawned = fallback_handle.is_some();
+
+    // Move the worker handles into bridge threads that forward the outcome into
+    // Tokio oneshot channels (JoinHandle itself is not pollable).
+    std::thread::Builder::new()
+        .name("hft-primary-bridge".into())
+        .spawn(move || {
+            let outcome = match primary_handle.join() {
+                Ok(outcome) => FireOutcome::Fired(Box::new(outcome)),
+                Err(_) => FireOutcome::Panicked("primary firing thread panicked".to_string()),
+            };
+            let _ = tx_primary.send(outcome);
+        })?;
+    if let Some(handle) = fallback_handle {
+        std::thread::Builder::new()
+            .name("hft-fallback-bridge".into())
+            .spawn(move || {
+                let outcome = match handle.join() {
+                    Ok(outcome) => FireOutcome::Fired(Box::new(outcome)),
+                    Err(_) => FireOutcome::Panicked("fallback firing thread panicked".to_string()),
+                };
+                let _ = tx_fallback.send(outcome);
+            })?;
+    }
+
+    // =========================================================================
+    // STAGE 1: PHASE FREEZE + ATOMIC TARGET PUBLICATION (NO COORDINATOR SPIN)
+    // =========================================================================
+    let freeze_lead_ms = cfg
+        .timing
+        .phase_freeze_lead_ms
+        .max(cfg.timing.prestage_lead_ms + cfg.timing.spin_lead_time_ms + 150);
+    let freeze_unix_ns = static_target_unix_ns.saturating_sub(freeze_lead_ms * 1_000_000);
+    let now_ns = transport::execution::unix_now_ns();
+    let freeze_is_late = freeze_unix_ns <= now_ns;
+    if !freeze_is_late {
+        let wait = Duration::from_nanos(freeze_unix_ns - now_ns);
+        println!(
+            "  ⏳ Freezing phase estimate in {:.3}s (T - {}ms)...",
+            wait.as_secs_f64(),
+            freeze_lead_ms
+        );
+        tokio::time::sleep(wait).await;
+    }
+
+    let mut final_target_unix_ns = static_target_unix_ns;
+    let mut phase_applied = false;
+    if freeze_is_late {
+        println!(
+            "\n⚠️ Phase freeze point already passed (started too late). Firing on static S* only."
+        );
+        if static_target_unix_ns <= transport::execution::unix_now_ns() {
+            println!(
+                "🚨 Static target is already in the past — the shot will be sent immediately and may be late."
+            );
+        }
+    } else if cfg.timing.phase_mode != config::PhaseMode::Off {
+        let estimate = phase_state
+            .lock()
+            .map(|tracker| tracker.estimate(target_ts))
+            .ok();
+
+        match estimate {
+            Some(est) if est.valid => {
+                let delta_edge_ms = cfg.timing.phase_delta_edge_ms.unwrap_or(0.0);
+                let candidate_ns = est.fire_unix_ns(delta_edge_ms);
+
+                // Never allow a phase prediction to fire before the left edge of
+                // the window: arriving before B_last<T burns the nonce in a T-1
+                // block. Allow a small positive overshoot so a late window can
+                // still be saved from a negative static S* (premature revert).
+                let target_ns = target_ts * 1_000_000_000;
+                let period_floor_ns = (est.period_ms * 1_000_000.0) as u64 + 5_000_000;
+                let lower = static_target_unix_ns
+                    .saturating_sub(120_000_000)
+                    .max(target_ns.saturating_sub(period_floor_ns))
+                    .min(static_target_unix_ns);
+                let upper = static_target_unix_ns.max(target_ns + 20_000_000);
+                let clamped_ns = candidate_ns.clamp(lower, upper);
+                println!("\n🧭 PHASE TRACKER ({} mode):", cfg.timing.phase_mode);
+                println!(
+                    "  Period:                  {:.3} ms (MAD {:.2} ms, {} samples)",
+                    est.period_ms, est.period_mad_ms, est.samples
+                );
+                println!(
+                    "  L_eff (feed+skew):       {:.3} ms  [bounds {:.3} .. {:.3}, {} transitions]",
+                    est.feed_latency_ms,
+                    est.feed_latency_lower_ms,
+                    est.feed_latency_upper_ms,
+                    est.boundary_transitions
+                );
+                println!(
+                    "  Predicted crossing (obs):{:+.3} ms vs T",
+                    est.crossing_phase_ms
+                );
+                println!(
+                    "  Target block index k:    {}..{} ({})",
+                    est.k_lower,
+                    est.k_upper,
+                    if est.k_lower == est.k_upper {
+                        "unambiguous"
+                    } else {
+                        "ambiguous -> static S*"
+                    }
+                );
+                println!(
+                    "  t_obs(prev block):       {:+.3} ms after T",
+                    (est.predicted_prev_unix_ns as i128 - target_ts as i128 * 1_000_000_000) as f64
+                        / 1e6
+                );
+                println!(
+                    "  Phase fire (delta {:+.2}ms): {:+.3} ms vs T+S*",
+                    delta_edge_ms,
+                    (clamped_ns as i128 - static_target_unix_ns as i128) as f64 / 1e6
+                );
+                println!("  Confidence:              {:.2}", est.confidence);
+
+                let edge_uncalibrated = cfg.timing.phase_delta_edge_ms.is_none();
+                if cfg.timing.phase_mode == config::PhaseMode::Adjust
+                    && est.confidence >= 0.60
+                    && !edge_uncalibrated
+                {
+                    final_target_unix_ns = clamped_ns;
+                    phase_applied = true;
+                    println!("  ✅ Applied phase-derived fire target");
+                } else if cfg.timing.phase_mode == config::PhaseMode::Adjust && edge_uncalibrated {
+                    println!(
+                        "  🚨 phase_mode=adjust refused: phase_delta_edge_ms is not calibrated. Copy optimal_edge_offset_ms from calibration.json first."
+                    );
+                } else {
+                    println!("  ℹ️ Static S* retained (report-only or low confidence)");
+                }
+            }
+            Some(est) => {
+                println!(
+                    "\n🧭 PHASE TRACKER: estimate rejected ({}) — firing on static S*",
+                    est.invalid_reason
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
+                );
+            }
+            None => println!("\n🧭 PHASE TRACKER: unavailable — firing on static S*"),
+        }
+    }
+
+    println!("\n⏱️ NANOSECOND TIMING SCHEDULE:");
+    println!(
+        "  Static target (T+S*):    {} ns ({:+}ms)",
+        static_target_unix_ns, submission_offset_ms
+    );
+    println!(
+        "  Final worker target:     {} ns ({:+.3}ms vs T+S*, phase {})",
+        final_target_unix_ns,
+        (final_target_unix_ns as i128 - static_target_unix_ns as i128) as f64 / 1e6,
+        if phase_applied { "ON" } else { "off" }
+    );
+
+    // Publish the absolute target, then arm. Release/Acquire pairing guarantees
+    // workers see the target before they observe `armed == true`.
+    target_atomic.store(final_target_unix_ns, Ordering::Release);
+    armed.store(true, Ordering::Release);
+
+    println!(
+        "\n🚀 [STAGE 1/5] ARMED: isolated workers own the spin-wait, coordinator is off the firing path..."
+    );
+
+    let mut primary_stream: Option<TlsStream<TcpStream>> = None;
+    let mut primary_res: anyhow::Result<FireTimings> =
+        Err(anyhow::anyhow!("primary worker did not report"));
+    match rx_primary.await {
+        Ok(FireOutcome::Fired(outcome)) => {
+            let WorkerOutcome { stream, result } = *outcome;
+            primary_stream = Some(stream);
+            primary_res = result;
+        }
+        Ok(FireOutcome::Panicked(reason)) => {
+            println!("  ⚠️ {reason}; continuing on fallback if it fired");
+        }
+        Err(_) => {
+            println!(
+                "  ⚠️ Primary firing bridge closed unexpectedly; continuing on fallback if it fired"
+            );
+        }
+    }
+
+    let mut fallback_tuple: Option<(TlsStream<TcpStream>, anyhow::Result<FireTimings>)> = None;
+    if fallback_spawned {
+        match rx_fallback.await {
+            Ok(FireOutcome::Fired(outcome)) => {
+                let WorkerOutcome { stream, result } = *outcome;
+                fallback_tuple = Some((stream, result));
+            }
+            Ok(FireOutcome::Panicked(reason)) => {
+                println!("  ⚠️ {reason}; continuing on primary if it fired");
+            }
+            Err(_) => {
+                println!(
+                    "  ⚠️ Fallback firing bridge closed unexpectedly; continuing on primary if it fired"
+                );
+            }
+        }
+    }
+
+    if primary_stream.is_none() && fallback_tuple.is_none() {
+        anyhow::bail!("Both primary and fallback firing workers failed before dispatch");
+    }
+    let primary_dispatch_failed = primary_stream.is_none();
+
     let (write_start, write_dur, flush_dur) = match (&primary_res, &fallback_tuple) {
         (Ok((ws1, wc1, fc1)), Some((_, Ok((ws2, wc2, fc2))))) => {
             let ws = (*ws1).min(*ws2);
-            let wd = wc1.saturating_duration_since(*ws1).min(wc2.saturating_duration_since(*ws2));
-            let fd = fc1.saturating_duration_since(*wc1).min(fc2.saturating_duration_since(*wc2));
+            let wd = wc1
+                .saturating_duration_since(*ws1)
+                .min(wc2.saturating_duration_since(*ws2));
+            let fd = fc1
+                .saturating_duration_since(*wc1)
+                .min(fc2.saturating_duration_since(*wc2));
             (ws, wd, fd)
         }
         (Ok((ws, wc, fc)), _) => (
@@ -701,6 +1265,9 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         _ => anyhow::bail!("Both Primary and Fallback socket writes failed!"),
     };
 
+    // Phase tracker is no longer needed once the shot is out.
+    phase_stop.store(true, Ordering::Relaxed);
+
     println!(
         "  ✅ [Stage 1 Complete] Dispatched in parallel (write: {:?}, flush: {:?})",
         write_dur, flush_dur
@@ -710,12 +1277,19 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     // STAGE 2: JSON-RPC RECEIPT
     // =========================================================================
     println!("\n📨 [STAGE 2/5] DRAINING SEQUENCER JSON-RPC RESPONSE...");
-    let primary_write_ok = primary_res.is_ok();
-    let fallback_write_ok = fallback_tuple.as_ref().map_or(false, |(_, r)| r.is_ok());
+    let primary_write_ok = !primary_dispatch_failed && primary_res.is_ok();
+    let fallback_write_ok = fallback_tuple.as_ref().is_some_and(|(_, r)| r.is_ok());
 
     let primary_drain_fut = async {
         if primary_write_ok {
-            transport::execution::drain_http_response(&mut primary_stream, Duration::from_secs(5)).await.ok()
+            match primary_stream.as_mut() {
+                Some(stream) => {
+                    transport::execution::drain_http_response(stream, Duration::from_secs(5))
+                        .await
+                        .ok()
+                }
+                None => None,
+            }
         } else {
             None
         }
@@ -724,7 +1298,9 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     let fallback_drain_fut = async {
         if fallback_write_ok {
             if let Some((ref mut fb_stream, _)) = fallback_tuple {
-                transport::execution::drain_http_response(fb_stream, Duration::from_secs(5)).await.ok()
+                transport::execution::drain_http_response(fb_stream, Duration::from_secs(5))
+                    .await
+                    .ok()
             } else {
                 None
             }
@@ -733,14 +1309,15 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
         }
     };
 
-    let (primary_http_resp, fallback_http_resp) = tokio::join!(primary_drain_fut, fallback_drain_fut);
+    let (primary_http_resp, fallback_http_resp) =
+        tokio::join!(primary_drain_fut, fallback_drain_fut);
 
-    let primary_outcome = primary_http_resp.as_ref().and_then(|resp| {
-        transport::response::parse_json_rpc_outcome::<String>(&resp.body).ok()
-    });
-    let fallback_outcome = fallback_http_resp.as_ref().and_then(|resp| {
-        transport::response::parse_json_rpc_outcome::<String>(&resp.body).ok()
-    });
+    let primary_outcome = primary_http_resp
+        .as_ref()
+        .and_then(|resp| transport::response::parse_json_rpc_outcome::<String>(&resp.body).ok());
+    let fallback_outcome = fallback_http_resp
+        .as_ref()
+        .and_then(|resp| transport::response::parse_json_rpc_outcome::<String>(&resp.body).ok());
 
     let mut accepted_hash = None;
     let mut accepted_http_status = 200u16;
@@ -761,7 +1338,9 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
             if let Some(ref resp) = fallback_http_resp {
                 accepted_http_status = resp.status_code;
             }
-            println!("  ✅ Fallback Ingress: Accepted Tx Hash: {hash} (HTTP {accepted_http_status})");
+            println!(
+                "  ✅ Fallback Ingress: Accepted Tx Hash: {hash} (HTTP {accepted_http_status})"
+            );
         } else {
             println!("  ✅ Fallback Ingress: Also Accepted Tx Hash: {hash}");
         }
@@ -770,10 +1349,16 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     // Inspect secondary errors / duplicate notices
     if accepted_hash.is_some() {
         if let Some(transport::response::JsonRpcOutcome::Error(ref err)) = primary_outcome {
-            println!("  ℹ️ Primary Ingress duplicate notice: {} (harmless; sibling accepted)", err.message);
+            println!(
+                "  ℹ️ Primary Ingress duplicate notice: {} (harmless; sibling accepted)",
+                err.message
+            );
         }
         if let Some(transport::response::JsonRpcOutcome::Error(ref err)) = fallback_outcome {
-            println!("  ℹ️ Fallback Ingress duplicate notice: {} (harmless; sibling accepted)", err.message);
+            println!(
+                "  ℹ️ Fallback Ingress duplicate notice: {} (harmless; sibling accepted)",
+                err.message
+            );
         }
     } else {
         // Neither returned Success! Check for benign duplicate / nonce advance
@@ -786,17 +1371,29 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
             _ => None,
         });
 
-        if let Some(err) = pri_err.filter(|e| transport::response::is_benign_duplicate_error(e, nonce)) {
-            println!("  ℹ️ Primary Ingress reported nonce advance: {} (harmless duplicate)", err.message);
+        if let Some(err) =
+            pri_err.filter(|e| transport::response::is_benign_duplicate_error(e, nonce))
+        {
+            println!(
+                "  ℹ️ Primary Ingress reported nonce advance: {} (harmless duplicate)",
+                err.message
+            );
             accepted_hash = Some(prepared_tx.tx_hash.clone());
-        } else if let Some(err) = fb_err.filter(|e| transport::response::is_benign_duplicate_error(e, nonce)) {
-            println!("  ℹ️ Fallback Ingress reported nonce advance: {} (harmless duplicate)", err.message);
+        } else if let Some(err) =
+            fb_err.filter(|e| transport::response::is_benign_duplicate_error(e, nonce))
+        {
+            println!(
+                "  ℹ️ Fallback Ingress reported nonce advance: {} (harmless duplicate)",
+                err.message
+            );
             accepted_hash = Some(prepared_tx.tx_hash.clone());
         } else {
             // Real fatal errors on all streams
             let mut err_msgs = Vec::new();
             if let Some(transport::response::JsonRpcOutcome::Error(e)) = primary_outcome {
                 err_msgs.push(format!("Primary: {}", e.message));
+            } else if primary_dispatch_failed {
+                err_msgs.push("Primary: worker failed before dispatch".to_string());
             } else if primary_http_resp.is_none() && primary_write_ok {
                 err_msgs.push("Primary: Timed out waiting for response".to_string());
             }
@@ -805,7 +1402,10 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
             } else if fallback_http_resp.is_none() && fallback_write_ok {
                 err_msgs.push("Fallback: Timed out waiting for response".to_string());
             }
-            anyhow::bail!("Sequencer rejected transaction on all ingress routes: {}", err_msgs.join(" | "));
+            anyhow::bail!(
+                "Sequencer rejected transaction on all ingress routes: {}",
+                err_msgs.join(" | ")
+            );
         }
     }
 
@@ -817,51 +1417,63 @@ async fn run_production_race(config_path: &Path) -> anyhow::Result<()> {
     // =========================================================================
     println!("\n📡 [STAGE 3/5] MONITORING SEQUENCER FEED FOR SOFT CONFIRMATION...");
     let feed_timeout = Duration::from_secs(10);
-    let feed_obs = match tokio::time::timeout(feed_timeout, feed_rx).await {
-        Ok(Ok(obs)) => {
-            let feed_arrival = obs.observed_at.saturating_duration_since(write_start);
-            println!("  ✅ [Stage 3 Complete] SOFT CONFIRMATION IN SEQUENCER FEED!");
-            println!("    Block Sequence:       #{}", obs.sequence_number);
-            println!("    Block Hash:           {}", obs.block_hash);
-            println!(
-                "    Block Timestamp:      {} (Target: {}, Delta: {:+}s)",
-                obs.block_timestamp,
-                target_ts,
-                obs.block_timestamp as i64 - target_ts as i64
-            );
-            println!(
-                "    FIFO Position:        #{} of {} txs in block",
-                obs.feed_tx_index, obs.total_txs_in_block
-            );
-            if obs.feed_tx_index == 0 {
+    let feed_obs = match feed_rx {
+        Some(rx) => match tokio::time::timeout(feed_timeout, rx).await {
+            Ok(Ok(obs)) => {
+                let feed_arrival = obs.observed_at.saturating_duration_since(write_start);
+                println!("  ✅ [Stage 3 Complete] SOFT CONFIRMATION IN SEQUENCER FEED!");
+                println!("    Block Sequence:       #{}", obs.sequence_number);
+                println!("    Block Hash:           {}", obs.block_hash);
                 println!(
-                    "    🏆 FIRST USER TRANSACTION IN SEQUENCER BLOCK (Normalized FIFO Rank #0, onchain RPC index #1)!"
+                    "    Block Timestamp:      {} (Target: {}, Delta: {:+}s)",
+                    obs.block_timestamp,
+                    target_ts,
+                    obs.block_timestamp as i64 - target_ts as i64
                 );
-            } else {
                 println!(
-                    "    ℹ️ Feed Block Position: User Tx #{} (Normalized FIFO Rank #{}, expected onchain RPC index #{})",
-                    obs.feed_tx_index,
-                    obs.feed_tx_index,
-                    obs.feed_tx_index + 1
+                    "    FIFO Position:        #{} of {} txs in block",
+                    obs.feed_tx_index, obs.total_txs_in_block
                 );
+                if obs.feed_tx_index == 0 {
+                    println!(
+                        "    🏆 FIRST USER TRANSACTION IN SEQUENCER BLOCK (Normalized FIFO Rank #0, onchain RPC index #1)!"
+                    );
+                } else {
+                    println!(
+                        "    ℹ️ Feed Block Position: User Tx #{} (Normalized FIFO Rank #{}, expected onchain RPC index #{})",
+                        obs.feed_tx_index,
+                        obs.feed_tx_index,
+                        obs.feed_tx_index + 1
+                    );
+                }
+                println!(
+                    "    Feed Arrival Delay:   {:?} after write_start",
+                    feed_arrival
+                );
+                Some(obs)
             }
-            println!(
-                "    Feed Arrival Delay:   {:?} after write_start",
-                feed_arrival
-            );
-            Some(obs)
-        }
-        Ok(Err(_)) => {
-            println!("  ⚠️ Feed observer channel closed unexpectedly.");
-            None
-        }
-        Err(_) => {
-            println!(
-                "  ⚠️ Timed out waiting for Sequencer Feed soft confirmation (10s). Proceeding to Stage 4."
-            );
+            Ok(Err(_)) => {
+                println!("  ⚠️ Feed observer channel closed unexpectedly.");
+                None
+            }
+            Err(_) => {
+                println!(
+                    "  ⚠️ Timed out waiting for Sequencer Feed soft confirmation (10s). Proceeding to Stage 4."
+                );
+                None
+            }
+        },
+        None => {
+            println!("  ⚠️ No live feed session this run; skipping soft confirmation.");
             None
         }
     };
+
+    // Phase tracker is no longer needed once the shot is out. Detach it instead
+    // of joining: `blocking_recv` cannot be interrupted, and a dead feed would
+    // otherwise hang the post-fire verification stages.
+    phase_stop.store(true, Ordering::Relaxed);
+    drop(phase_thread);
 
     // =========================================================================
     // STAGE 4: EXECUTED (ONCHAIN RECEIPT & RECONCILIATION)

@@ -68,17 +68,16 @@ impl ResponseParser {
         let mut is_chunked = false;
         for h in res.headers.iter() {
             if h.name.eq_ignore_ascii_case("content-length") {
-                if let Ok(s) = std::str::from_utf8(h.value) {
-                    if let Ok(cl) = s.trim().parse::<usize>() {
-                        content_length = Some(cl);
-                    }
+                if let Ok(s) = std::str::from_utf8(h.value)
+                    && let Ok(cl) = s.trim().parse::<usize>()
+                {
+                    content_length = Some(cl);
                 }
-            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-                if let Ok(s) = std::str::from_utf8(h.value) {
-                    if s.trim().eq_ignore_ascii_case("chunked") {
-                        is_chunked = true;
-                    }
-                }
+            } else if h.name.eq_ignore_ascii_case("transfer-encoding")
+                && let Ok(s) = std::str::from_utf8(h.value)
+                && s.trim().eq_ignore_ascii_case("chunked")
+            {
+                is_chunked = true;
             }
         }
 
@@ -100,7 +99,9 @@ impl ResponseParser {
                 let size_clean = size_str.split(';').next().unwrap_or("").trim();
                 let chunk_size = match usize::from_str_radix(size_clean, 16) {
                     Ok(sz) => sz,
-                    Err(e) => return Err(anyhow::anyhow!("Invalid chunk size '{size_clean}': {e}")),
+                    Err(e) => {
+                        return Err(anyhow::anyhow!("Invalid chunk size '{size_clean}': {e}"));
+                    }
                 };
 
                 let chunk_data_start = offset + crlf_pos + 2;
@@ -119,7 +120,9 @@ impl ResponseParser {
                             content_length: Some(body.len()),
                             body,
                         }));
-                    } else if let Some(trailer_end) = trailer_slice.windows(4).position(|w| w == b"\r\n\r\n") {
+                    } else if let Some(trailer_end) =
+                        trailer_slice.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
                         let total_consumed = chunk_data_start + trailer_end + 4;
                         self.buffer.drain(..total_consumed);
                         return Ok(Some(HttpResponse {
@@ -187,7 +190,9 @@ pub fn parse_json_rpc_outcome<T: for<'de> Deserialize<'de>>(
         return Ok(JsonRpcOutcome::Success(res));
     }
 
-    Err(anyhow::anyhow!("JSON-RPC response contained neither result nor error"))
+    Err(anyhow::anyhow!(
+        "JSON-RPC response contained neither result nor error"
+    ))
 }
 
 pub fn is_benign_duplicate_error(err: &JsonRpcError, tx_nonce: u64) -> bool {
@@ -211,20 +216,20 @@ pub fn is_benign_duplicate_error(err: &JsonRpcError, tx_nonce: u64) -> bool {
     false
 }
 
-pub fn parse_json_rpc_result<T: for<'de> Deserialize<'de>>(
-    body: &[u8],
-) -> anyhow::Result<T> {
-    let resp: JsonRpcResponse<T> = serde_json::from_slice(body)
-        .map_err(|e| anyhow::anyhow!("Failed to parse JSON-RPC response: {e}. Raw: {}", String::from_utf8_lossy(body)))?;
+pub fn parse_json_rpc_result<T: for<'de> Deserialize<'de>>(body: &[u8]) -> anyhow::Result<T> {
+    let resp: JsonRpcResponse<T> = serde_json::from_slice(body).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to parse JSON-RPC response: {e}. Raw: {}",
+            String::from_utf8_lossy(body)
+        )
+    })?;
 
     if let Some(err) = resp.error {
         return Err(anyhow::anyhow!(
             "JSON-RPC error (code {}): {}{}",
             err.code,
             err.message,
-            err.data
-                .map(|d| format!(" data: {d}"))
-                .unwrap_or_default()
+            err.data.map(|d| format!(" data: {d}")).unwrap_or_default()
         ));
     }
 

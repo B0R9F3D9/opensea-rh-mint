@@ -3,8 +3,8 @@ use socket2::SockRef;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 pub fn create_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let mut root_store = rustls::RootCertStore::empty();
@@ -20,21 +20,36 @@ pub fn create_tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(config))
 }
 
-pub const BROWSER_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 pub async fn connect_low_latency_tcp(addr: SocketAddr) -> anyhow::Result<TcpStream> {
     let tcp_stream = TcpStream::connect(addr).await?;
     let sock = SockRef::from(&tcp_stream);
     sock.set_nodelay(true)?;
 
-    // Aggressive keepalive: probe every 1 second
+    // Sockets in the hot path live for ~5s. A 1s keepalive fired probes exactly
+    // at T-2s and T-1s, adding pointless traffic right before the trigger.
+    // 15s keeps the probe strictly off the critical window.
     let keepalive = socket2::TcpKeepalive::new()
-        .with_time(std::time::Duration::from_secs(1))
-        .with_interval(std::time::Duration::from_secs(1));
+        .with_time(std::time::Duration::from_secs(15))
+        .with_interval(std::time::Duration::from_secs(5));
     #[cfg(target_os = "linux")]
     let keepalive = keepalive.with_retries(3);
     let _ = sock.set_tcp_keepalive(&keepalive);
+
+    // macOS has no MSG_NOSIGNAL; suppress SIGPIPE on the socket itself.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let val: libc::c_int = 1;
+        libc::setsockopt(
+            tcp_stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            &val as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
 
     #[cfg(target_os = "linux")]
     unsafe {
@@ -116,4 +131,26 @@ pub async fn resolve_domain_ips(domain: &str, port: u16) -> anyhow::Result<Vec<S
         return Err(anyhow::anyhow!("No IPv4 addresses found for '{addr_str}'"));
     }
     Ok(addrs)
+}
+
+/// Resolves an explicitly pinned ingress endpoint (canonicalized to `ip:443`
+/// when the port is omitted) or falls back to the first DNS A record.
+pub async fn resolve_pinned_or_dns(
+    domain: &str,
+    pinned: Option<&str>,
+) -> anyhow::Result<(String, SocketAddr)> {
+    if let Some(raw) = pinned
+        && let Some(normalized) = crate::config::normalize_ingress_endpoint(raw)
+    {
+        if let Ok(addr) = normalized.parse::<SocketAddr>() {
+            return Ok((normalized, addr));
+        }
+        tracing::warn!("Pinned ingress '{raw}' is not an ip:port; falling back to DNS");
+    }
+    let ips = resolve_domain_ips(domain, 443).await?;
+    let addr = ips
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("No IP resolved for domain '{domain}'"))?;
+    Ok((addr.to_string(), addr))
 }

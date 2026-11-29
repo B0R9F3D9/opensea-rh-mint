@@ -39,7 +39,7 @@
 ### Системные требования
 * **ОС**: Linux (Ubuntu 22.04 LTS / Debian / Amazon Linux 2023 рекомендуется для production VPS) или macOS (для локальной разработки и тестов).
 * **Rust**: `rustc` и `cargo` версии 1.80.0 или новее.
-* **Сетевое размещение**: Для минимального пинга к секвенсору Robinhood Chain (`sequencer.mainnet.chain.robinhood.com`) рекомендуется инстанс в регионе **AWS us-east-2 (Ohio)** (например, `c6i.xlarge` или `c7i.xlarge`).
+* **Сетевое размещение**: Для минимального пинга к секвенсору Robinhood Chain (`sequencer.mainnet.chain.robinhood.com`) рекомендуется инстанс в регионе **AWS us-east-2 (Ohio)** — `c6in.2xlarge` с `--cpu-options CoreCount=4,ThreadsPerCore=1` (усиленный сетевой контроллер Nitro, 4 чистых физических ядра без HT-сиблингов). Перед боем промерьте все три физические AZ (`use2-az1/2/3`) через `./scripts/map_az.sh bench`.
 
 ### Быстрое развёртывание на AWS EC2 (в 1 команду)
 Для полностью автоматизированного развёртывания бота с вашей локальной машины на арендованный сервер AWS EC2 подготовлен скрипт `scripts/deploy.sh`:
@@ -92,7 +92,7 @@ sudo ./scripts/setup_aws_hft.sh
 9. Отключает адаптивный коалесцинг прерываний на сетевой карте (ENA / virtio) через `ethtool` и расширяет кольцевые буферы RX/TX до 4096.
 
 ### Локальная сборка проекта (с оптимизациями под текущий процессор)
-Для достижения абсолютного максимума производительности проект собирается через `Makefile`, который автоматически применяет флаги `target-cpu=native`, `lto=fat`, `codegen-units=1` и `panic=abort`:
+Для достижения абсолютного максимума производительности проект собирается через `Makefile`, который автоматически применяет флаги `target-cpu=native`, `lto=fat`, `codegen-units=1` и `panic=unwind` (паника fallback-воркера не должна убивать успешный primary-выстрел):
 ```bash
 # Сборка бинарника с оптимизацией под микроархитектуру хоста:
 make build
@@ -156,6 +156,10 @@ sequencer_signer_address = "0xDaa526086787d9DEbE1D7F3FFdb1fE50cf8687F4" # Авт
 # Если оставить пустую строку "", бот выберет IP через DNS
 selected_ingress_ip = ""
 
+# Второй, физически другой Envoy IP для настоящего Dual-Fire.
+# `make benchmark` печатает готовую пару primary/fallback. Пусто = оба сокета в один IP.
+fallback_ingress_ip = ""
+
 [wallet]
 # Приватный ключ кошелька (HEX). Рекомендуется экспортировать через переменную окружения!
 private_key = ""
@@ -169,13 +173,27 @@ quantity = 1                                                    # Количес
 [timing]
 target_timestamp = 0         # 0 = бот сам прочитает startTime из контракта SeaDrop
 submission_offset_ms = 0     # Базовое смещение (автоматически переопределяется файлом calibration.json)
-spin_lead_time_ms = 30       # За сколько миллисекунд до дедлайна переходить в горячий спин-лок
+spin_lead_time_ms = 30       # Окно горячего спина каждого изолированного воркера перед выстрелом
 gas_limit = 800000           # Лимит газа для вызова mintPublic с запасом
 base_fee_multiplier = 3.0    # Множитель к L2 Base Fee из ArbGasInfo (защита от скачков цены газа)
 max_priority_fee_per_gas = 0 # Чаевые валидатору (0.00 Gwei)
 primary_core_id = 1          # Выделенное ядро CPU для Primary HFT-потока (физическое ядро 1)
 fallback_core_id = 2         # Выделенное ядро CPU для Fallback HFT-потока (физическое ядро 0/2, НЕ брат Primary!)
 enable_dual_fire = true      # Режим параллельной отправки (Dual-Fire) через два сокета на разных ядрах
+
+# Pre-staging: 0 = выключено. Включать только после `make prestage` на живом Envoy.
+prestage_lead_ms = 0
+
+# off | report | adjust. report = прогноз в лог, стрельба по статическому S*.
+phase_mode = "report"
+
+# Заполняется из calibration.json -> optimal_edge_offset_ms.
+# Пока ключ отсутствует, adjust отказывается менять время выстрела.
+# phase_delta_edge_ms = -3.0
+
+phase_freeze_lead_ms = 300   # За сколько мс до T фиксируется фазовый прогноз
+enable_sched_fifo = true     # Linux: SCHED_FIFO только на двух короткоживущих firing-потоках
+sched_fifo_priority = 80
 ```
 
 ### Безопасное задание приватного ключа
@@ -346,6 +364,16 @@ make benchmark SAMPLES=5000
 ```toml
 selected_ingress_ip = "3.141.111.43:443"
 ```
+* Бенчмарк теперь сам печатает готовый блок `RECOMMENDED DUAL-FIRE CONFIG`: два самых быстрых Envoy IP. Второй IP закрепите как `fallback_ingress_ip`, чтобы Dual-Fire бил в два разных инстанса, а не в один:
+```toml
+fallback_ingress_ip = "3.141.111.87:443"
+```
+* **Физическая AZ важнее имени зоны.** В `us-east-2` имена `2a/2b/2c` у разных аккаунтов указывают на разные ДЦ. Сверяйте `AvailabilityZoneId` (`use2-az1/2/3`) и запускайте бенчмарк с инстанса в каждой AZ:
+```bash
+make az-map                 # ZoneName <-> ZoneId
+./scripts/map_az.sh bench   # на самом EC2: печатает AZ ID и гоняет benchmark
+```
+* Для боевых машин используйте `c6in.2xlarge` с `--cpu-options CoreCount=4,ThreadsPerCore=1` (4 чистых физических ядра: 0 — ОС/фид/координатор, 1 — primary, 2 — fallback, 3 — резерв).
 
 ---
 
@@ -361,6 +389,23 @@ make probe-smoke
 * Offset около границы $\to$ `ExactTargetBoundary` (периодически фиксируется FIFO Rank #0).
 * Поздний offset $\to$ `IntraSecondLate` или `DelayedNextSecond`.
 * Если первая последовательность целевой секунды не была поймана в окне $\to$ `BoundaryUnresolved` (с гарантированным `target_block_matched = false`).
+
+---
+
+### Шаг 5b: A/B проверка Pre-Staging на Envoy (`make prestage`)
+
+Проверяет, держит ли живой Envoy Robinhood неполную TLS 1.3 запись и даёт ли досылка последнего байта выигрыш под нагрузкой. **Ноль газа**: используется `eth_sendRawTransaction("0x00")`, который отбрасывается на RPC-слое.
+
+```bash
+make prestage PRESTAGE_LEAD=25 PRESTAGE_PAIRS=50 PRESTAGE_OFFSET=0
+# Эквивалент: ./target/release/robinhood-mint-bot calibrate prestage --lead-ms 25 --pairs 50 --offset-ms 0
+```
+
+Плечи чередуются по секундам: «full record» шлёт всю TLS-запись в целевой момент, «pre-staged» отправляет всё, кроме последнего AEAD-байта, за `lead` мс, а в целевой момент досылает 1 байт. Оба плеча используют одинаковый pre-encrypted record — различие только в TCP-фрагментации.
+
+* `p90` pre-staged ниже full на >5% и нет ошибок $\to$ вердикт `ENABLE`.
+* Иначе оставьте `prestage_lead_ms = 0`.
+* Положительный результат обязательно перепроверьте на своём `S*` (`--offset-ms`), а не только на границе секунды.
 
 ---
 
@@ -441,15 +486,36 @@ make run
 2. Загружается `calibration.json` и проверяется совместимость IP и Chain ID.
 3. Проводится pre-flight опрос контракта, подтверждение `startTime` и ончейн-симуляция.
 4. Заранее компилируется и подписывается боевая EIP-1559 транзакция `mintPublic`.
-5. **Безопасное ожидание (Pre-flight sleep)**: если дроп стартует более чем через 5 секунд, процесс спит в `tokio::time::sleep`, **не открывая сокеты заранее** (это гарантирует защиту от закрытия соединений сервером Envoy по `idle_timeout` 30–60с).
-6. **Подключение сокетов на $T - 5$с**: открытие двух независимых TLS-сокетов с флагами `TCP_NODELAY`, `SO_KEEPALIVE`, `TCP_QUICKACK` и ALPN `http/1.1` (Primary и Fallback).
-7. **Безопасный прогрев на $T - 4$с**: отправка легковесного зонда `eth_sendRawTransaction("0x00")` и гарантированный дренаж ответа до $T - 3$с (оставляет сокеты прогретыми и свободными от мусора перед решающим броском).
-8. Подключение долгоживущей сессии `FeedSession` и предварительная регистрация подписки на ожидаемый хэш транзакции.
-9. Пассивный сон до начала окна $T - \text{spin\_lead\_time\_ms}$.
-10. **Прогретый Dual-Fire пул воркеров**: предварительный спавн двух OS-потоков `hft-worker-primary` (на `primary_core_id`) и `hft-worker-fallback` (на `fallback_core_id`) на $T - 3$с, жестко привязанных к ядрам через `sched_setaffinity`.
-11. **Атомарный спуск курка (Zero-Cost Trigger)**: двухфазный Arming ($T - 130$мс) $\to$ Hot Spin ($T - 30$мс) $\to$ атомарный триггер за ~15–30 нс на 64-байтном барьере `AlignedAtomicBool` с гарантированной изоляцией координатора на Core 0.
+5. **Раннее подключение фида на $T - 15$с**: `FeedSession` вычитывает бэклог и стартует фазовый трекер с полным циклом дрейфа (`~4с`) до целевой секунды.
+6. **Безопасное ожидание (Pre-flight sleep)**: если дроп стартует более чем через 5 секунд, процесс спит в `tokio::time::sleep`, **не открывая HTTP-сокеты заранее** (защита от `idle_timeout` Envoy).
+7. **Подключение сокетов на $T - 5$с**: Primary идёт в `selected_ingress_ip`, Fallback — в `fallback_ingress_ip` (если задан), с `TCP_NODELAY`, `SO_KEEPALIVE(15s)`, `TCP_QUICKACK` и ALPN `http/1.1`.
+8. **Безопасный прогрев на $T - 4$с**: зонд `eth_sendRawTransaction("0x00")` и полный дренаж ответа до $T - 3$с.
+9. **Pre-encryption на холодном пути**: готовый HTTP-запрос шифруется в одну TLS 1.3 запись заранее; на горячем пути — только `libc::send()`.
+10. **Прогретый Dual-Fire пул воркеров на $T - 3$с**: два OS-потока на `primary_core_id` / `fallback_core_id`, опционально `SCHED_FIFO` с жёсткими дедлайнами.
+11. **Фазовый freeze на $T - 300$мс**: координатор публикует `final_target_unix_ns` в `AlignedAtomicU64` и `armed`. **Спин-луп живёт внутри каждого воркера**: Core 0 больше не отсчитывает выстрел, поэтому прерывание на координаторе не задерживает оба HFT-ядра. При `prestage_lead_ms > 0` Primary-воркер сам последовательно шлёт префикс и последний байт (без `dup(fd)` и без гонок XPS).
 12. **Отказоустойчивый параллельный дренаж (Stage 2)**: параллельное вычитывание ответов с обоих сокетов через `tokio::join!`, мягкая обработка безвредных дубликатов (`nonce too low: tx: N state: N+1` / `already known`) и продолжение пайплайна при успехе любого сокета.
 13. Проводятся все 5 стадий сквозной верификации и отрисовывается ASCII-дашборд ончейн-результата.
+
+---
+
+### Фазовый трекер и Real-Time тюнинг (опционально)
+
+**`phase_mode`** управляет замкнутым контуром по живому фиду:
+
+| Режим | Поведение |
+|---|---|
+| `off` | Только статический `S*` из `calibration.json` |
+| `report` (по умолчанию) | Прогнозирует `t_obs(prev block)`, печатает поправку, но стреляет по `S*` |
+| `adjust` | Стреляет по `t_obs(prev block) + phase_delta_edge_ms`, если `confidence ≥ 0.60` |
+
+`adjust` **не включится**, пока `phase_delta_edge_ms` не задан: сначала прогоните `make calibrate` и скопируйте `optimal_edge_offset_ms` из `calibration.json`. Трекер оценивает `L_eff` (лаг фида + skew часов) по чистым переходам секунды и использует верхнюю границу, чтобы никогда не округлить номер целевого блока вниз. Трекер привязывается к левой границе FIFO-окна `(B_last<T, B_T]` — стрелять сразу после `T` неоптимально, если предыдущий блок закрылся за 80 мс до `T`.
+
+**Изоляция ядер (Linux, требует reboot):**
+```bash
+sudo ./scripts/apply_kernel_isolation.sh
+sudo reboot
+```
+Скрипт пишет `isolcpus/nohz_full/rcu_nocbs` в `/etc/default/grub.d/99-hft-isolation.cfg` (не в `/etc/default/grub`, который на AWS Ubuntu перезатирается cloud-init), разводит IRQ по housekeeping-ядру и настраивает XPS TX-очередей. После reboot — `cat /proc/cmdline` и `lscpu -e`.
 
 ---
 
@@ -461,12 +527,16 @@ make run
 |---|---|---|---|
 | `make build` | `cargo build --release` | Сборка бинарника с `target-cpu=native` | `RUSTFLAGS="..."` |
 | `make setcap` | `sudo setcap cap_net_admin,cap_sys_nice,cap_ipc_lock+ep $(BINARY)` | Назначение Linux capabilities (`CAP_NET_ADMIN`, `CAP_SYS_NICE`, `CAP_IPC_LOCK`) | — |
-| `make test` | `cargo test` | Прогон всех 16 unit-тестов | — |
+| `make test` | `cargo test` | Прогон всех 34 unit-теста | — |
 | `make verify-l1` | `robinhood-mint-bot verify-l1` | Проверка авторизации секвенсора на L1 | `CONFIG=config.toml` |
-| `make benchmark` | `robinhood-mint-bot benchmark` | Многопутевой бенчмарк Envoy Ingress | `SAMPLES=5000` |
+| `make benchmark` | `robinhood-mint-bot benchmark` | Многопутевой бенчмарк Envoy Ingress + `RECOMMENDED` primary/fallback | `SAMPLES=5000` |
+| `make az-map` | `./scripts/map_az.sh describe` | Карта `ZoneName <-> ZoneId` (физические AZ) | `AWS_REGION=us-east-2` |
+| `make kernel-isolation` | `sudo ./scripts/apply_kernel_isolation.sh` | `isolcpus/nohz_full` + IRQ/XPS (нужен reboot) | `HFT_ISOLATED_CPUS=1,2` |
 | `make stream` | `robinhood-mint-bot calibrate stream` | Пассивный анализ ритма фида и кадэнса | `SAMPLES=5000` |
 | `make probe-smoke` | `robinhood-mint-bot calibrate probe` | Быстрый тест классификатора границ | `CONFIG=config.toml` |
-| `make calibrate` | `robinhood-mint-bot calibrate` | Активная калибровка $S^*$ (RBD) | `OFFSETS="..." PROBES=30` |
+| `make prestage` | `robinhood-mint-bot calibrate prestage` | Zero-gas A/B последнего байта TLS на Envoy | `PRESTAGE_LEAD=25 PRESTAGE_PAIRS=50` |
+| `make prestage-smoke` | `robinhood-mint-bot calibrate prestage` | Быстрый 10-парный sanity-тест pre-staging | `PRESTAGE_LEAD=25` |
+| `make calibrate` | `robinhood-mint-bot calibrate` | Активная калибровка $S^*$ (RBD) + `optimal_edge_offset_ms` | `OFFSETS="..." PROBES=30` |
 | `make calibrate-narrow` | `robinhood-mint-bot calibrate` | Детальный замер узкого диапазона | `CONFIG=config.toml` |
 | `make capture` | `robinhood-mint-bot capture` | Захват фреймов фида в JSONL-файл | `COUNT=20` |
 | `make verify-feed` | `robinhood-mint-bot verify` | Проверка криптографических подписей ECDSA | `CAPTURE_FILE=...` |

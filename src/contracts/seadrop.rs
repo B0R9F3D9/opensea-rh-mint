@@ -46,8 +46,8 @@ sol! {
 }
 
 pub const ARB_GAS_INFO_ADDRESS: Address = Address::new([
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x6c,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x6c,
 ]);
 
 pub fn encode_mint_public_calldata(
@@ -99,12 +99,7 @@ mod tests {
     fn test_mint_public_selector() {
         // mintPublic(address,address,address,uint256) selector should be 4 bytes
         assert_eq!(ISeaDrop::mintPublicCall::SELECTOR.len(), 4);
-        let calldata = encode_mint_public_calldata(
-            Address::ZERO,
-            Address::ZERO,
-            Address::ZERO,
-            1,
-        );
+        let calldata = encode_mint_public_calldata(Address::ZERO, Address::ZERO, Address::ZERO, 1);
         assert_eq!(&calldata[..4], &ISeaDrop::mintPublicCall::SELECTOR);
         // 4 bytes selector + 4 * 32 bytes = 132 bytes
         assert_eq!(calldata.len(), 132);

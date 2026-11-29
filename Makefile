@@ -9,6 +9,9 @@ CONFIG         ?= config.toml
 SAMPLES        ?= 300
 OFFSETS        ?= -30,-20,-10,0,10,20,30
 PROBES         ?= 30
+PRESTAGE_LEAD  ?= 25
+PRESTAGE_PAIRS ?= 50
+PRESTAGE_OFFSET?= 0
 PROVIDER_RPC   ?= https://rpc.mainnet.chain.robinhood.com
 FEED_URL       ?= wss://feed.mainnet.chain.robinhood.com
 COUNT          ?= 20
@@ -20,7 +23,7 @@ CAPTURE_FILE   ?= captured_feed.jsonl
 RUSTFLAGS      ?= -C target-cpu=native
 
 .DEFAULT_GOAL  := help
-.PHONY: help build release setcap test check verify-l1 benchmark benchmark-all stream probe-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile deploy clean
+.PHONY: help build release setcap test check verify-l1 benchmark benchmark-all stream probe-smoke prestage prestage-smoke calibrate calibrate-narrow recon run capture verify-feed reconcile deploy clean
 
 help:
 	@echo ""
@@ -40,7 +43,11 @@ help:
 	@echo "   make stream             - Step 3: Passive stream stability analysis (default SAMPLES=1000)"
 	@echo "   make benchmark          - Step 4: Multi-route Sequencer Ingress latency benchmark (default SAMPLES=$(SAMPLES))"
 	@echo "   make benchmark-all      - Step 4b: Multi-route Ingress & Provider RPC benchmark"
+	@echo "   make az-map             - Step 4c: Print ZoneName <-> ZoneId map (physical AZs)"
+	@echo "   make kernel-isolation   - Step 4d: Opt-in GRUB/IRQ/XPS isolation (requires reboot)"
 	@echo "   make probe-smoke        - Step 5: Quick 10-probe sanity test of target-boundary classification"
+	@echo "   make prestage           - Step 5b: Zero-gas A/B test of last-byte TLS pre-staging (LEAD=$(PRESTAGE_LEAD)ms, PAIRS=$(PRESTAGE_PAIRS))"
+	@echo "   make prestage-smoke     - Step 5c: Quick 10-pair pre-staging sanity test"
 	@echo "   make calibrate          - Step 6: Coarse calibration (7x30 RBD: OFFSETS='$(OFFSETS)' PROBES=$(PROBES))"
 	@echo "   make calibrate-narrow   - Step 7: Narrow-range sweep (offsets 0..20 by 2ms, 100 probes each)"
 	@echo "   make recon              - Step 9: Pre-flight SeaDrop contract inspection, fees & simulation"
@@ -88,6 +95,14 @@ benchmark-all: $(BINARY)
 	@echo "📡 Running multi-route Ingress & Provider RPC benchmark ($(SAMPLES) samples)..."
 	$(BINARY) benchmark --config $(CONFIG) --samples $(SAMPLES) --provider-rpc $(PROVIDER_RPC)
 
+az-map:
+	@chmod +x scripts/map_az.sh
+	@./scripts/map_az.sh describe
+
+kernel-isolation:
+	@chmod +x scripts/apply_kernel_isolation.sh
+	sudo ./scripts/apply_kernel_isolation.sh
+
 stream calibrate-stream: $(BINARY)
 	@echo "⏱️ Running passive feed stream calibration ($(if $(filter 300,$(SAMPLES)),1000,$(SAMPLES)) samples)..."
 	$(BINARY) calibrate stream --config $(CONFIG) --samples $(if $(filter 300,$(SAMPLES)),1000,$(SAMPLES)) --feed-url $(FEED_URL)
@@ -95,6 +110,14 @@ stream calibrate-stream: $(BINARY)
 probe-smoke: $(BINARY)
 	@echo "🎯 Running smoke calibration test (10 probes)..."
 	$(BINARY) calibrate probe --config $(CONFIG) --probes 10
+
+prestage: $(BINARY)
+	@echo "🧪 Running zero-gas TLS pre-staging A/B test (lead=$(PRESTAGE_LEAD)ms, pairs=$(PRESTAGE_PAIRS))..."
+	$(BINARY) calibrate prestage --config $(CONFIG) --lead-ms $(PRESTAGE_LEAD) --pairs $(PRESTAGE_PAIRS) --offset-ms $(PRESTAGE_OFFSET)
+
+prestage-smoke: $(BINARY)
+	@echo "🧪 Running quick pre-staging A/B sanity test (10 pairs)..."
+	$(BINARY) calibrate prestage --config $(CONFIG) --lead-ms $(PRESTAGE_LEAD) --pairs 10 --offset-ms $(PRESTAGE_OFFSET)
 
 calibrate calibrate-coarse: $(BINARY)
 	@echo "🎯 Running coarse timing calibration (offsets: $(OFFSETS), probes: $(PROBES))..."

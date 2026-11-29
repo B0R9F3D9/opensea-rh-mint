@@ -327,6 +327,13 @@ systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null ||
 chronyc makestep 2>/dev/null || true
 chronyc tracking 2>/dev/null || true
 
+# Warn if the wall clock is far enough off to invalidate a sub-ms S* calibration.
+CHRONY_OFFSET="$(chronyc tracking 2>/dev/null | awk -F: '/System time/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')"
+if [ -n "$CHRONY_OFFSET" ]; then
+  echo "  [i] Chrony system-time offset: ${CHRONY_OFFSET}"
+  echo "      Keep |offset| below ~1ms. A clock step after calibration invalidates S*."
+fi
+
 # 7. Configure CPU Scaling Governor to Performance & Prevent Throttling
 echo "[+] 7. Configuring CPU Scaling Governor to Maximum Performance..."
 if [ -d /sys/devices/system/cpu/cpu0/cpufreq ]; then
@@ -345,6 +352,18 @@ fi
 if command -v x86_energy_perf_policy &>/dev/null; then
   x86_energy_perf_policy performance 2>/dev/null || true
 fi
+
+# Hyper-Threading / core-count sanity. With ThreadsPerCore=1 on c6in.2xlarge the
+# guest sees 4 vCPUs; on a default 8-vCPU instance core 1/2 may be HT siblings.
+VISIBLE_CPUS="$(nproc 2>/dev/null || echo 0)"
+THREADS_PER_CORE="$(lscpu 2>/dev/null | awk -F: '/Thread\(s\) per core:/ {gsub(/ /, "", $2); print $2; exit}')"
+echo "  [i] Visible vCPUs: ${VISIBLE_CPUS} | Threads per core: ${THREADS_PER_CORE:-unknown}"
+if [ -n "$THREADS_PER_CORE" ] && [ "$THREADS_PER_CORE" -gt 1 ]; then
+  echo "      ⚠️ HT is enabled: cores 1 and 2 can be siblings. Relaunch with"
+  echo "      --cpu-options CoreCount=4,ThreadsPerCore=1 and check 'lscpu -e'."
+fi
+echo "  [i] Optional kernel isolation (isolcpus/nohz_full/IRQ/XPS):"
+echo "      sudo ./scripts/apply_kernel_isolation.sh && sudo reboot"
 
 # Ensure governor persists across reboots in Debian/Ubuntu
 if [ -d /etc/default ]; then

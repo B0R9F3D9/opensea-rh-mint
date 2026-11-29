@@ -12,6 +12,11 @@ sequencer_signer_address = "0xDaa526086787d9DEbE1D7F3FFdb1fE50cf8687F4"
 # Optional: Pin to specific benchmarked Envoy ingress IP (e.g. "3.141.111.43:443"). If empty, auto-resolves DNS.
 selected_ingress_ip = "3.141.111.43:443"
 
+# Optional: Second, physically distinct Envoy ingress IP for true Dual-Fire.
+# Leave empty to keep both sockets on `selected_ingress_ip` (degraded, single-route).
+# Run `make benchmark` — it now prints the two fastest IPs in ready-to-paste form.
+fallback_ingress_ip = ""
+
 [wallet]
 # Set funded private key here or via ROBINHOOD_PRIVATE_KEY environment variable
 private_key = ""
@@ -24,11 +29,37 @@ quantity = 1
 
 [timing]
 target_timestamp = 0         # 0 = auto-sync from onchain publicDrop.startTime on launch
-submission_offset_ms = 0     # Empirical lead/lag offset (ms)
-spin_lead_time_ms = 30       # Monotonic spin-wait window before submission
+submission_offset_ms = 0     # Empirical lead/lag offset (ms), produced by `make calibrate`
+spin_lead_time_ms = 30       # Worker coarse-sleep window before its own monotonic spin
 gas_limit = 800000           # Fixed gas limit with safety margin
 base_fee_multiplier = 3.0    # Multiplier applied to ArbGasInfo perArbGasTotal
 max_priority_fee_per_gas = 0 # 0.00 Gwei floor for node validation
 primary_core_id = 1          # Dedicated CPU core for Primary HFT trigger thread (physical core 1)
-fallback_core_id = 2         # Dedicated CPU core for Fallback trigger thread (physical core 0/2, avoid HT sibling)
+fallback_core_id = 2         # Dedicated CPU core for Fallback trigger thread (avoid HT sibling)
 enable_dual_fire = true      # Parallel dual-fire socket execution across isolated cores
+
+# --- Pre-staging (0 = disabled). Validate with `make prestage` before enabling. ---
+# Sends all but the final AEAD byte of the TLS 1.3 record `prestage_lead_ms` early,
+# then pushes 1 byte at the target instant. Primary socket only; fallback always
+# sends the full record as insurance.
+prestage_lead_ms = 0
+
+# --- Live feed phase tracker: "off" | "report" | "adjust" ---
+# report = predict and log, keep static S* (safe default)
+# adjust = use the phase-derived fire time when confidence >= 0.60
+phase_mode = "report"
+
+# Empirical constant for t_fire = t_obs(last block before T) + delta_edge.
+# Negative = fire earlier. Absorbs feed latency + upstream one-way delay + clock skew.
+# `make calibrate` prints optimal_edge_offset_ms. Leave commented until you have
+# it: phase_mode = "adjust" refuses to fire without a calibrated value.
+# phase_delta_edge_ms = -3.0
+
+# How long before the target second the phase estimate is frozen and the
+# absolute target is published to the isolated workers.
+phase_freeze_lead_ms = 300
+
+# Linux only: promote the two firing workers to SCHED_FIFO. Every spin is
+# bounded, so a lost trigger cannot wedge the machine. Set false to opt out.
+enable_sched_fifo = true
+sched_fifo_priority = 80

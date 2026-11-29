@@ -1,6 +1,4 @@
-use crate::transport::feed_decoder::{
-    parse_feed_frame, recover_signer, BroadcastMessage,
-};
+use crate::transport::feed_decoder::{BroadcastMessage, parse_feed_frame, recover_signer};
 pub use crate::transport::feed_session::{FeedObservation, FeedSession};
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256, U256};
@@ -28,11 +26,15 @@ pub async fn capture_feed(
     count: usize,
 ) -> anyhow::Result<()> {
     println!("\n📡 CONNECTING TO SEQUENCER FEED: {feed_ws_url}");
-    let (ws_stream, response) = connect_async(feed_ws_url).await
+    let (ws_stream, response) = connect_async(feed_ws_url)
+        .await
         .map_err(|e| anyhow::anyhow!("WebSocket connection to feed failed: {e}"))?;
 
     println!("✅ Connected to feed! HTTP Status: {}", response.status());
-    println!("💾 Saving up to {count} raw broadcast frames to {}\n", output_path.display());
+    println!(
+        "💾 Saving up to {count} raw broadcast frames to {}\n",
+        output_path.display()
+    );
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -60,7 +62,10 @@ pub async fn capture_feed(
                 file.flush()?;
 
                 captured += 1;
-                print!("\r  Captured {captured}/{count} frames in {:.2}s...", start.elapsed().as_secs_f64());
+                print!(
+                    "\r  Captured {captured}/{count} frames in {:.2}s...",
+                    start.elapsed().as_secs_f64()
+                );
                 let _ = std::io::stdout().flush();
 
                 if captured >= count {
@@ -70,7 +75,10 @@ pub async fn capture_feed(
         }
     }
 
-    println!("\n\n🎉 Feed capture complete: {captured} frames saved to {}.\n", output_path.display());
+    println!(
+        "\n\n🎉 Feed capture complete: {captured} frames saved to {}.\n",
+        output_path.display()
+    );
     Ok(())
 }
 
@@ -79,7 +87,10 @@ pub fn verify_captured_feed_file(
     chain_id: u64,
     expected_signer: Address,
 ) -> anyhow::Result<()> {
-    println!("\n🔐 CRYPTOGRAPHIC VERIFICATION of {}", input_path.display());
+    println!(
+        "\n🔐 CRYPTOGRAPHIC VERIFICATION of {}",
+        input_path.display()
+    );
     println!("  Target Chain ID: {chain_id}");
     println!("  Expected BatchPoster Signer: {expected_signer}\n");
 
@@ -132,7 +143,10 @@ pub fn verify_captured_feed_file(
                     }
                     Err(e) => {
                         invalid_signatures += 1;
-                        println!("  ❌ Signature recovery failed on seq {}: {e}", msg.sequence_number);
+                        println!(
+                            "  ❌ Signature recovery failed on seq {}: {e}",
+                            msg.sequence_number
+                        );
                     }
                 }
             }
@@ -205,7 +219,10 @@ pub async fn reconcile_feed_against_rpc(
             let mut frame_authenticated = true;
             for msg in messages {
                 if msg.signature_v2.is_none() {
-                    println!("  ❌ Cryptographic trust violation on seq {}: missing signature_v2", msg.sequence_number);
+                    println!(
+                        "  ❌ Cryptographic trust violation on seq {}: missing signature_v2",
+                        msg.sequence_number
+                    );
                     frame_authenticated = false;
                     auth_failures += 1;
                     continue;
@@ -213,19 +230,27 @@ pub async fn reconcile_feed_against_rpc(
                 match recover_signer(msg, chain_id) {
                     Ok(recovered) if recovered == expected_signer => {}
                     Ok(recovered) => {
-                        println!("  ❌ Cryptographic trust violation on seq {}: recovered {recovered}, expected {expected_signer}", msg.sequence_number);
+                        println!(
+                            "  ❌ Cryptographic trust violation on seq {}: recovered {recovered}, expected {expected_signer}",
+                            msg.sequence_number
+                        );
                         frame_authenticated = false;
                         auth_failures += 1;
                     }
                     Err(e) => {
-                        println!("  ❌ Cryptographic recovery failed on seq {}: {e}", msg.sequence_number);
+                        println!(
+                            "  ❌ Cryptographic recovery failed on seq {}: {e}",
+                            msg.sequence_number
+                        );
                         frame_authenticated = false;
                         auth_failures += 1;
                     }
                 }
             }
             if !frame_authenticated {
-                println!("  ⚠️ Skipping unauthenticated frame at line {line_idx} due to cryptographic trust violation");
+                println!(
+                    "  ⚠️ Skipping unauthenticated frame at line {line_idx} due to cryptographic trust violation"
+                );
                 continue;
             }
         }
@@ -243,7 +268,10 @@ pub async fn reconcile_feed_against_rpc(
             let seq = feed_block.sequence_number;
 
             // Query RPC for the same block number
-            let rpc_block = match provider.get_block_by_number(BlockNumberOrTag::Number(seq)).await {
+            let rpc_block = match provider
+                .get_block_by_number(BlockNumberOrTag::Number(seq))
+                .await
+            {
                 Ok(Some(b)) => b,
                 _ => {
                     println!("  ⚠️ Block {seq} not found on RPC yet, skipping");
@@ -252,7 +280,9 @@ pub async fn reconcile_feed_against_rpc(
             };
 
             let rpc_hash = format!("0x{:x}", rpc_block.header.hash);
-            if !feed_block.block_hash.is_empty() && !feed_block.block_hash.eq_ignore_ascii_case(&rpc_hash) {
+            if !feed_block.block_hash.is_empty()
+                && !feed_block.block_hash.eq_ignore_ascii_case(&rpc_hash)
+            {
                 println!(
                     "  ❌ Block hash mismatch on seq {seq}: Feed={}, RPC={}",
                     feed_block.block_hash, rpc_hash
@@ -263,7 +293,11 @@ pub async fn reconcile_feed_against_rpc(
             // Reconcile transactions:
             // Notice: In Arbitrum Nitro, the first transaction in an L2 block is ArbitrumInternalTx!
             // Therefore strictly: rpc_tx_count == feed_tx_count + 1
-            let rpc_tx_hashes: Vec<String> = rpc_block.transactions.hashes().map(|h| format!("0x{:x}", h)).collect();
+            let rpc_tx_hashes: Vec<String> = rpc_block
+                .transactions
+                .hashes()
+                .map(|h| format!("0x{:x}", h))
+                .collect();
             let rpc_tx_count = rpc_tx_hashes.len();
             let feed_tx_count = feed_block.transactions.len();
 
@@ -311,8 +345,15 @@ pub async fn reconcile_feed_against_rpc(
     println!("  ❌ Auth Failures:          {auth_failures}");
     println!("--------------------------------------------------------");
 
-    if hash_mismatches == 0 && count_mismatches == 0 && tx_mismatches == 0 && auth_failures == 0 && blocks_reconciled > 0 {
-        println!("✨ 100% RECONCILIATION CONFIRMED: Cryptographic trust chain and sequential transactions match RPC ground truth!\n");
+    if hash_mismatches == 0
+        && count_mismatches == 0
+        && tx_mismatches == 0
+        && auth_failures == 0
+        && blocks_reconciled > 0
+    {
+        println!(
+            "✨ 100% RECONCILIATION CONFIRMED: Cryptographic trust chain and sequential transactions match RPC ground truth!\n"
+        );
         Ok(())
     } else {
         Err(anyhow::anyhow!(
@@ -341,27 +382,27 @@ pub fn spawn_feed_observer(
         let target_clean = target_tx_hash.trim().to_ascii_lowercase();
 
         while let Some(msg_res) = read_stream.next().await {
-            if let Ok(msg) = msg_res {
-                if msg.is_text() || msg.is_binary() {
-                    let data = msg.into_data();
-                    if let Ok(feed_blocks) = parse_feed_frame(&data) {
-                        for block in feed_blocks {
-                            for (idx, tx_hash) in block.transactions.iter().enumerate() {
-                                if tx_hash.trim().to_ascii_lowercase() == target_clean {
-                                    let now = Instant::now();
-                                    let obs = FeedObservation {
-                                        sequence_number: block.sequence_number,
-                                        block_hash: block.block_hash,
-                                        block_timestamp: block.timestamp,
-                                        feed_tx_index: idx,
-                                        total_txs_in_block: block.transactions.len(),
-                                        observed_at: now,
-                                        session_generation: 0,
-                                        reorg_detected: false,
-                                    };
-                                    let _ = tx.send(obs);
-                                    return;
-                                }
+            if let Ok(msg) = msg_res
+                && (msg.is_text() || msg.is_binary())
+            {
+                let data = msg.into_data();
+                if let Ok(feed_blocks) = parse_feed_frame(&data) {
+                    for block in feed_blocks {
+                        for (idx, tx_hash) in block.transactions.iter().enumerate() {
+                            if tx_hash.trim().to_ascii_lowercase() == target_clean {
+                                let now = Instant::now();
+                                let obs = FeedObservation {
+                                    sequence_number: block.sequence_number,
+                                    block_hash: block.block_hash,
+                                    block_timestamp: block.timestamp,
+                                    feed_tx_index: idx,
+                                    total_txs_in_block: block.transactions.len(),
+                                    observed_at: now,
+                                    session_generation: 0,
+                                    reorg_detected: false,
+                                };
+                                let _ = tx.send(obs);
+                                return;
                             }
                         }
                     }
@@ -452,10 +493,10 @@ pub async fn calibrate_stream(
         }
         prev_seq = Some(block.sequence_number);
 
-        if let Some(p_ts) = prev_ts {
-            if block.timestamp > p_ts {
-                timestamp_advances += 1;
-            }
+        if let Some(p_ts) = prev_ts
+            && block.timestamp > p_ts
+        {
+            timestamp_advances += 1;
         }
         prev_ts = Some(block.timestamp);
 
@@ -490,18 +531,54 @@ fn print_stream_table(report: &StreamCalibrationReport) {
     println!("┌────────────────────────────────────┬────────────────────┐");
     println!("│ Metric                             │ Measured Value     │");
     println!("├────────────────────────────────────┼────────────────────┤");
-    println!("│ Analyzed Live Blocks               │ {:>18} │", report.total_blocks_analyzed);
-    println!("│ Mean Inter-Block Arrival Cadence   │ {:>16.2}ms │", report.mean_inter_block_ms);
-    println!("│ Median Inter-Block Arrival (p50)   │ {:>16.2}ms │", report.median_inter_block_ms);
-    println!("│ p90 Inter-Block Arrival            │ {:>16.2}ms │", report.p90_inter_block_ms);
-    println!("│ p99 Inter-Block Arrival            │ {:>16.2}ms │", report.p99_inter_block_ms);
-    println!("│ Mean Feed Transport Age            │ {:>16.2}ms │", report.mean_transport_age_ms);
-    println!("│ Median Feed Transport Age (p50)    │ {:>16.2}ms │", report.median_transport_age_ms);
-    println!("│ p90 Feed Transport Age             │ {:>16.2}ms │", report.p90_transport_age_ms);
-    println!("│ p99 Feed Transport Age             │ {:>16.2}ms │", report.p99_transport_age_ms);
-    println!("│ Timestamp Step Changes             │ {:>18} │", report.timestamp_advances);
-    println!("│ Sequence Gaps Detected             │ {:>18} │", report.sequence_gaps);
-    println!("│ Sequence Replays Detected          │ {:>18} │", report.sequence_replays);
+    println!(
+        "│ Analyzed Live Blocks               │ {:>18} │",
+        report.total_blocks_analyzed
+    );
+    println!(
+        "│ Mean Inter-Block Arrival Cadence   │ {:>16.2}ms │",
+        report.mean_inter_block_ms
+    );
+    println!(
+        "│ Median Inter-Block Arrival (p50)   │ {:>16.2}ms │",
+        report.median_inter_block_ms
+    );
+    println!(
+        "│ p90 Inter-Block Arrival            │ {:>16.2}ms │",
+        report.p90_inter_block_ms
+    );
+    println!(
+        "│ p99 Inter-Block Arrival            │ {:>16.2}ms │",
+        report.p99_inter_block_ms
+    );
+    println!(
+        "│ Mean Feed Transport Age            │ {:>16.2}ms │",
+        report.mean_transport_age_ms
+    );
+    println!(
+        "│ Median Feed Transport Age (p50)    │ {:>16.2}ms │",
+        report.median_transport_age_ms
+    );
+    println!(
+        "│ p90 Feed Transport Age             │ {:>16.2}ms │",
+        report.p90_transport_age_ms
+    );
+    println!(
+        "│ p99 Feed Transport Age             │ {:>16.2}ms │",
+        report.p99_transport_age_ms
+    );
+    println!(
+        "│ Timestamp Step Changes             │ {:>18} │",
+        report.timestamp_advances
+    );
+    println!(
+        "│ Sequence Gaps Detected             │ {:>18} │",
+        report.sequence_gaps
+    );
+    println!(
+        "│ Sequence Replays Detected          │ {:>18} │",
+        report.sequence_replays
+    );
     println!("└────────────────────────────────────┴────────────────────┘");
     println!("ℹ️ Passive calibration reveals transport delivery age and block cadence.");
     println!("   Run 'calibrate probe' with funded credentials to derive optimal S*.\n");
@@ -574,6 +651,13 @@ pub struct CalibrationArtifact {
     pub base_fee_multiplier: f64,
     pub max_priority_fee_per_gas: u64,
     pub buckets: Vec<OffsetBucketStats>,
+    /// Best empirical `t_fire - t_obs(last_block_before_T)` in milliseconds.
+    /// Feed this into `timing.phase_delta_edge_ms` for `phase_mode = "adjust"`.
+    #[serde(default)]
+    pub optimal_edge_offset_ms: Option<f64>,
+    /// Number of trials that contributed a previous-block observation.
+    #[serde(default)]
+    pub edge_sample_count: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -637,6 +721,125 @@ pub struct ProbeTrialResult {
     pub receipt_found: bool,
     pub receipt_status: Option<bool>,
     pub reconciliation_passed: Option<bool>,
+    /// `t_obs(last block before target_second) - target_second`, in milliseconds.
+    /// Always negative: the left edge of the FIFO window precedes T.
+    #[serde(default)]
+    pub prev_block_observed_offset_ms: Option<f64>,
+}
+
+/// Same `0x00` warm-up probe used by the production race, so calibration and
+/// firing share an identical socket lifecycle (fresh TLS session -> drained probe).
+async fn warm_ingress_socket(
+    stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    domain: &str,
+) -> anyhow::Result<()> {
+    let payload = crate::signer::format_raw_json_rpc_post(
+        domain,
+        "{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x00\"]}",
+    );
+    crate::transport::execution::fast_write_and_flush(
+        stream,
+        &payload,
+        Duration::from_millis(500),
+    )?;
+    crate::transport::execution::drain_http_response(stream, Duration::from_secs(2)).await?;
+    Ok(())
+}
+
+/// Fire-time offset relative to the observed left edge of the target FIFO
+/// window. Both inputs are expressed relative to the target second `T`:
+/// `fire = T + candidate_offset`, `left_edge = T + prev_observed_offset`.
+fn edge_offset_ms(candidate_offset_ms: i64, prev_block_observed_offset_ms: f64) -> f64 {
+    candidate_offset_ms as f64 - prev_block_observed_offset_ms
+}
+
+struct ProbeFireResult {
+    actual_send_unix_ns: u64,
+    write_start: Instant,
+    write_res: anyhow::Result<(Instant, Instant, Instant)>,
+}
+
+/// Spins and fires a probe on a dedicated short-lived OS thread, returning the
+/// stream through a oneshot. The Tokio worker is never blocked at SCHED_FIFO and
+/// never runs the spin loop, so the feed epoll driver cannot be starved during
+/// the `prev_block_observed_offset_ms` measurement.
+async fn fire_probe_on_thread(
+    mut stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    prepared: Option<crate::transport::prepared_tls::PreparedRecord>,
+    payload: Vec<u8>,
+    target_unix_ns: u64,
+    core_id: usize,
+    fifo_priority: Option<i32>,
+) -> (
+    Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    anyhow::Result<ProbeFireResult>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    let spawn_result = std::thread::Builder::new()
+        .name("probe-fire".into())
+        .spawn(move || {
+            crate::transport::execution::pin_thread_to_core(core_id);
+            if let Some(prio) = fifo_priority {
+                crate::transport::execution::set_realtime_fifo(prio);
+            }
+            let now_ns = crate::transport::execution::unix_now_ns();
+            let target_instant =
+                Instant::now() + Duration::from_nanos(target_unix_ns.saturating_sub(now_ns));
+            crate::transport::execution::spin_until(target_instant);
+
+            let actual_send_unix_ns = crate::transport::execution::unix_now_ns();
+            let write_start = Instant::now();
+
+            #[cfg(unix)]
+            let write_res = match prepared {
+                Some(record) => {
+                    use std::os::fd::AsRawFd;
+                    let fd = stream.get_ref().0.as_raw_fd();
+                    crate::transport::execution::raw_send_all(
+                        fd,
+                        &record.bytes,
+                        Instant::now() + Duration::from_millis(500),
+                    )
+                    .map(|(start, complete)| (start, complete, complete))
+                }
+                None => crate::transport::execution::fast_write_and_flush(
+                    &mut stream,
+                    &payload,
+                    Duration::from_millis(500),
+                ),
+            };
+            #[cfg(not(unix))]
+            let write_res = crate::transport::execution::fast_write_and_flush(
+                &mut stream,
+                &payload,
+                Duration::from_millis(500),
+            );
+
+            let _ = tx.send((
+                stream,
+                ProbeFireResult {
+                    actual_send_unix_ns,
+                    write_start,
+                    write_res,
+                },
+            ));
+        });
+
+    if let Err(e) = spawn_result {
+        return (
+            None,
+            Err(anyhow::anyhow!("failed to spawn probe firing thread: {e}")),
+        );
+    }
+
+    match rx.await {
+        Ok((stream, result)) => (Some(stream), Ok(result)),
+        Err(_) => (
+            None,
+            Err(anyhow::anyhow!("calibration firing thread panicked")),
+        ),
+    }
 }
 
 pub async fn calibrate_probe(
@@ -651,11 +854,27 @@ pub async fn calibrate_probe(
     println!("========================================================");
 
     let cfg = crate::config::Config::load(config_path)?;
-    let is_zero_key = cfg.wallet.private_key.trim_start_matches("0x").chars().all(|c| c == '0') || cfg.wallet.private_key.is_empty();
+
+    // mlockall is process-wide and safe from async context. CPU pinning and
+    // SCHED_FIFO are applied only to the short-lived firing thread below, never
+    // to a work-stealing Tokio worker.
+    crate::transport::execution::lock_process_memory();
+
+    let is_zero_key = cfg
+        .wallet
+        .private_key
+        .trim_start_matches("0x")
+        .chars()
+        .all(|c| c == '0')
+        || cfg.wallet.private_key.is_empty();
     if is_zero_key {
-        println!("\n⚠️ WARNING: Active probe calibration requires a funded wallet on Robinhood Chain.");
+        println!(
+            "\n⚠️ WARNING: Active probe calibration requires a funded wallet on Robinhood Chain."
+        );
         println!("  To calibrate submission lead time using live probe transactions:");
-        println!("  1. Configure a funded private_key in config.toml or export ROBINHOOD_PRIVATE_KEY=<key>");
+        println!(
+            "  1. Configure a funded private_key in config.toml or export ROBINHOOD_PRIVATE_KEY=<key>"
+        );
         println!("  2. Run 'robinhood-mint-bot calibrate probe --probes {probes_per_bucket}'");
         println!("  (Cleanly aborting active probe calibration without funded credentials)\n");
         return Ok(None);
@@ -668,7 +887,11 @@ pub async fn calibrate_probe(
 
     let balance = provider.get_balance(wallet_addr).await?;
     println!("  Signer Address:   {wallet_addr}");
-    println!("  Signer Balance:   {} wei ({} ETH)", balance, alloy::primitives::utils::format_ether(balance));
+    println!(
+        "  Signer Balance:   {} wei ({} ETH)",
+        balance,
+        alloy::primitives::utils::format_ether(balance)
+    );
 
     if balance.is_zero() {
         println!("  ❌ Wallet balance is 0. Cannot submit probe transactions for calibration.");
@@ -691,7 +914,10 @@ pub async fn calibrate_probe(
     let max_prio_fee = cfg.timing.max_priority_fee_per_gas as u128;
 
     println!("  Onchain Base Fee:        {base_fee} wei");
-    println!("  Effective Max Fee/Gas:   {max_fee_per_gas} wei (multiplier: {})", cfg.timing.base_fee_multiplier);
+    println!(
+        "  Effective Max Fee/Gas:   {max_fee_per_gas} wei (multiplier: {})",
+        cfg.timing.base_fee_multiplier
+    );
     println!("  Max Priority Fee:        {max_prio_fee} wei");
 
     // 1. Connect persistent, verified FeedSession
@@ -699,30 +925,38 @@ pub async fn calibrate_probe(
         &cfg.network.sequencer_feed_ws,
         cfg.network.chain_id,
         cfg.network.sequencer_signer_address,
-    ).await?;
+    )
+    .await?;
 
     // 2. Connect primary ingress socket & record resolved IP (deterministic connection)
     let tls_config = crate::transport::socket::create_tls_config()?;
-    let (resolved_ingress_ip, target_socket_addr) = if let Some(ref pin_ip) = cfg.network.selected_ingress_ip {
-        if let Ok(addr) = pin_ip.parse() {
-            (pin_ip.clone(), addr)
-        } else {
-            let ips = crate::transport::socket::resolve_domain_ips(&cfg.network.sequencer_domain, 443).await?;
-            let ip = ips.first().copied().ok_or_else(|| anyhow::anyhow!("No IP resolved for sequencer domain"))?;
-            (ip.ip().to_string(), ip)
-        }
-    } else {
-        let ips = crate::transport::socket::resolve_domain_ips(&cfg.network.sequencer_domain, 443).await?;
-        let ip = ips.first().copied().ok_or_else(|| anyhow::anyhow!("No IP resolved for sequencer domain"))?;
-        (ip.ip().to_string(), ip)
-    };
+    let (resolved_ingress_ip, target_socket_addr) =
+        crate::transport::socket::resolve_pinned_or_dns(
+            &cfg.network.sequencer_domain,
+            cfg.network.selected_ingress_ip.as_deref(),
+        )
+        .await?;
 
     let mut primary_stream = crate::transport::socket::connect_tls_to_addr(
         &cfg.network.sequencer_domain,
         target_socket_addr,
         Arc::clone(&tls_config),
-    ).await?;
-    println!("  ✅ Warm Keep-Alive TLS socket deterministically connected to {target_socket_addr} ({resolved_ingress_ip})");
+    )
+    .await?;
+    println!(
+        "  ✅ Warm Keep-Alive TLS socket deterministically connected to {target_socket_addr} ({resolved_ingress_ip})"
+    );
+    if let Err(e) = warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain).await {
+        println!("  ⚠️ Initial warm-up probe failed: {e}. Reconnecting a fresh socket...");
+        primary_stream = crate::transport::socket::connect_tls_to_addr(
+            &cfg.network.sequencer_domain,
+            target_socket_addr,
+            Arc::clone(&tls_config),
+        )
+        .await?;
+        warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain).await?;
+    }
+    println!("  ✨ Socket warmed and clear (same lifecycle as production fire path)");
 
     let candidate_offsets = match custom_offsets {
         Some(offsets) if !offsets.is_empty() => offsets,
@@ -732,7 +966,9 @@ pub async fn calibrate_probe(
     let mut trials: Vec<ProbeTrialResult> = Vec::with_capacity(total_trials);
     let mut trial_num = 0;
 
-    println!("\n🚀 Beginning {total_trials} target-scheduled trials via Randomized Block Design (RBD)...\n");
+    println!(
+        "\n🚀 Beginning {total_trials} target-scheduled trials via Randomized Block Design (RBD)...\n"
+    );
 
     // PRNG seed for block randomization
     let random_seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
@@ -749,29 +985,54 @@ pub async fn calibrate_probe(
 
         for offset in round_offsets {
             trial_num += 1;
-            println!("--- [Trial {trial_num}/{total_trials}] Candidate Offset: {:+}ms (Round {round}/{probes_per_bucket}) ---", offset);
+            println!(
+                "--- [Trial {trial_num}/{total_trials}] Candidate Offset: {:+}ms (Round {round}/{probes_per_bucket}) ---",
+                offset
+            );
 
             // Schedule transmission relative to a concrete future second boundary with nanosecond precision
             let now_sec = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let target_second = now_sec + 2;
-            let target_unix_ns = ((target_second as i64 * 1_000_000_000) + (offset * 1_000_000)) as u64;
+            let target_unix_ns =
+                ((target_second as i64 * 1_000_000_000) + (offset * 1_000_000)) as u64;
             let target_ms = (target_unix_ns / 1_000_000) as i64;
 
-            // Monitor exact target boundary transition sequence
+            // Monitor exact target boundary transition sequence and the left
+            // edge of the FIFO window (last block with timestamp T-1).
             let mut block_sub = feed_session.subscribe_blocks();
             let boundary_target_sec = target_second;
             let boundary_task = tokio::spawn(async move {
                 let deadline = Instant::now() + Duration::from_secs(4);
+                let mut prev_obs_ns: Option<u64> = None;
                 while Instant::now() < deadline {
-                    if let Ok(b) = block_sub.recv().await {
-                        if b.timestamp == boundary_target_sec {
-                            return (Some(b.sequence_number), Some(b.timestamp));
-                        } else if b.timestamp > boundary_target_sec {
-                            return (None, Some(b.timestamp));
+                    match block_sub.recv().await {
+                        Ok(b) => {
+                            if b.timestamp == boundary_target_sec.saturating_sub(1) {
+                                prev_obs_ns = Some(b.observed_unix_ns);
+                            }
+                            if b.timestamp == boundary_target_sec {
+                                return (
+                                    Some(b.sequence_number),
+                                    Some(b.timestamp),
+                                    prev_obs_ns,
+                                    Some(b.observed_unix_ns),
+                                );
+                            } else if b.timestamp > boundary_target_sec {
+                                return (
+                                    None,
+                                    Some(b.timestamp),
+                                    prev_obs_ns,
+                                    Some(b.observed_unix_ns),
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("Boundary observer lagged by {n} block(s)");
                         }
                     }
                 }
-                (None, None)
+                (None, None, prev_obs_ns, None)
             });
 
             // Build 0-value self-transfer transaction with exact production fee construction
@@ -792,30 +1053,112 @@ pub async fn calibrate_probe(
             let pre_send_generation = feed_session.session_generation();
             let feed_rx = feed_session.subscribe_tx(&tx.tx_hash).await;
 
+            // Pre-encrypt on the cold path exactly like the production fire path.
+            let prepared = match crate::transport::prepared_tls::preencrypt_request(
+                &mut primary_stream,
+                &tx.http_payload,
+            ) {
+                crate::transport::prepared_tls::PreEncryptOutcome::Ready(record) => Some(record),
+                crate::transport::prepared_tls::PreEncryptOutcome::Fallback(reason) => {
+                    println!(
+                        "  ℹ️ Probe pre-encryption skipped ({reason}); using state-machine path"
+                    );
+                    None
+                }
+                crate::transport::prepared_tls::PreEncryptOutcome::Poisoned(e) => {
+                    // rustls may have advanced its sequence number; firing a
+                    // classic record here would desynchronize the TLS stream.
+                    println!(
+                        "  🚨 Pre-encryption poisoned the probe stream ({e}); reconnecting and skipping this trial"
+                    );
+                    boundary_task.abort();
+                    feed_session.unsubscribe_tx(&tx.tx_hash).await;
+                    primary_stream = crate::transport::socket::connect_tls_to_addr(
+                        &cfg.network.sequencer_domain,
+                        target_socket_addr,
+                        Arc::clone(&tls_config),
+                    )
+                    .await?;
+                    let _ = warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain)
+                        .await;
+                    continue;
+                }
+            };
+
             // Compute wait time until target transmission with nanosecond precision
             let now_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             if target_unix_ns > now_unix_ns {
                 let wait_ns = target_unix_ns - now_unix_ns;
-                // Sleep coarse if more than 25ms remain (25,000,000 ns)
-                if wait_ns > 25_000_000 {
-                    tokio::time::sleep(Duration::from_nanos(wait_ns - 25_000_000)).await;
+                // Sleep coarse, leaving 10ms for the short-lived firing thread
+                // to spawn, pin and promote itself without a Tokio thread ever
+                // running at SCHED_FIFO.
+                if wait_ns > 10_000_000 {
+                    tokio::time::sleep(Duration::from_nanos(wait_ns - 10_000_000)).await;
                 }
             }
 
-            // Monotonic spin-wait loop on dedicated core with nanosecond precision
-            let now_before_spin = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
-            if target_unix_ns > now_before_spin {
-                let remaining_ns = target_unix_ns - now_before_spin;
-                let target_instant = Instant::now() + Duration::from_nanos(remaining_ns);
-                while Instant::now() < target_instant {
-                    std::hint::spin_loop();
-                }
-            }
+            let fifo_priority = if cfg.timing.enable_sched_fifo {
+                Some(cfg.timing.sched_fifo_priority)
+            } else {
+                None
+            };
+            let core_id = cfg.timing.primary_core_id;
 
-            // Exact moment spin loop completed and transmission begins
-            let actual_send_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+            // Hot spin + send on a dedicated OS thread; the async task awaits a
+            // oneshot, so Tokio's epoll driver and the feed reader keep running.
+            let (stream_back, fired) = fire_probe_on_thread(
+                primary_stream,
+                prepared,
+                tx.http_payload.clone(),
+                target_unix_ns,
+                core_id,
+                fifo_priority,
+            )
+            .await;
+
+            primary_stream = match stream_back {
+                Some(stream) => stream,
+                None => {
+                    if let Err(e) = fired {
+                        println!("  ⚠️ Firing thread failed ({e}); reconnecting socket");
+                    }
+                    boundary_task.abort();
+                    feed_session.unsubscribe_tx(&tx.tx_hash).await;
+                    primary_stream = crate::transport::socket::connect_tls_to_addr(
+                        &cfg.network.sequencer_domain,
+                        target_socket_addr,
+                        Arc::clone(&tls_config),
+                    )
+                    .await?;
+                    let _ = warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain)
+                        .await;
+                    continue;
+                }
+            };
+
+            let fired = match fired {
+                Ok(fired) => fired,
+                Err(e) => {
+                    println!("  ⚠️ Firing result lost ({e}); reconnecting socket");
+                    boundary_task.abort();
+                    feed_session.unsubscribe_tx(&tx.tx_hash).await;
+                    primary_stream = crate::transport::socket::connect_tls_to_addr(
+                        &cfg.network.sequencer_domain,
+                        target_socket_addr,
+                        Arc::clone(&tls_config),
+                    )
+                    .await?;
+                    let _ = warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain)
+                        .await;
+                    continue;
+                }
+            };
+            let ProbeFireResult {
+                actual_send_unix_ns,
+                write_start,
+                write_res,
+            } = fired;
             let schedule_error_us = (actual_send_unix_ns as i64 - target_unix_ns as i64) / 1_000;
-            let write_start = Instant::now();
 
             let mut trial_res = ProbeTrialResult {
                 candidate_offset_ms: offset,
@@ -844,15 +1187,11 @@ pub async fn calibrate_probe(
                 receipt_found: false,
                 receipt_status: None,
                 reconciliation_passed: None,
+                prev_block_observed_offset_ms: None,
             };
 
-            // Fire transaction with bounded 500ms timeout to prevent hanging on socket backpressure
-            let write_res = crate::transport::execution::fast_write_and_flush(
-                &mut primary_stream,
-                &tx.http_payload,
-                Duration::from_millis(500),
-            );
-            let write_complete_unix_ns = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+            let write_complete_unix_ns =
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             trial_res.write_complete_unix_ns = write_complete_unix_ns;
             println!(
                 "  Fired at unix_ns: {} (SchedErr: {:+}µs, write/flush: {:.2}ms)",
@@ -862,7 +1201,9 @@ pub async fn calibrate_probe(
             );
 
             if let Err(e) = write_res {
-                println!("  ❌ Socket write error: {e}. Marking connection poisoned, reconnecting...");
+                println!(
+                    "  ❌ Socket write error: {e}. Marking connection poisoned, reconnecting..."
+                );
                 trial_res.ingress_error = Some(e.to_string());
                 trial_res.socket_poisoned_reconnected = true;
                 feed_session.unsubscribe_tx(&tx.tx_hash).await;
@@ -870,22 +1211,34 @@ pub async fn calibrate_probe(
                     &cfg.network.sequencer_domain,
                     target_socket_addr,
                     Arc::clone(&tls_config),
-                ).await {
+                )
+                .await
+                {
                     primary_stream = new_stream;
-                    println!("  🔄 Successfully reconnected fresh Keep-Alive TLS socket to {target_socket_addr}");
+                    let _ = warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain)
+                        .await;
+                    println!(
+                        "  🔄 Successfully reconnected and re-warmed Keep-Alive TLS socket to {target_socket_addr}"
+                    );
                 }
                 trials.push(trial_res);
                 continue;
             }
 
-            let http_resp_res = crate::transport::execution::drain_http_response(&mut primary_stream, Duration::from_secs(5)).await;
+            let http_resp_res = crate::transport::execution::drain_http_response(
+                &mut primary_stream,
+                Duration::from_secs(5),
+            )
+            .await;
             let ingress_rtt_us = write_start.elapsed().as_micros() as u64;
             trial_res.ingress_rtt_us = Some(ingress_rtt_us);
 
             let http_resp = match http_resp_res {
                 Ok(resp) => resp,
                 Err(e) => {
-                    println!("  ❌ Ingress read error/timeout: {e}. Marking connection poisoned, reconnecting...");
+                    println!(
+                        "  ❌ Ingress read error/timeout: {e}. Marking connection poisoned, reconnecting..."
+                    );
                     trial_res.ingress_error = Some(e.to_string());
                     trial_res.socket_poisoned_reconnected = true;
                     feed_session.unsubscribe_tx(&tx.tx_hash).await;
@@ -893,32 +1246,48 @@ pub async fn calibrate_probe(
                         &cfg.network.sequencer_domain,
                         target_socket_addr,
                         Arc::clone(&tls_config),
-                    ).await {
+                    )
+                    .await
+                    {
                         primary_stream = new_stream;
-                        println!("  🔄 Successfully reconnected fresh Keep-Alive TLS socket to {target_socket_addr}");
+                        let _ =
+                            warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain)
+                                .await;
+                        println!(
+                            "  🔄 Successfully reconnected and re-warmed Keep-Alive TLS socket to {target_socket_addr}"
+                        );
                     }
                     trials.push(trial_res);
                     continue;
                 }
             };
 
-            let parsed_result = crate::transport::response::parse_json_rpc_result::<String>(&http_resp.body);
+            let parsed_result =
+                crate::transport::response::parse_json_rpc_result::<String>(&http_resp.body);
             match parsed_result {
                 Ok(_) => {
                     trial_res.ingress_accepted = true;
-                    println!("  Ingress accepted in {:.2}ms (HTTP {})", ingress_rtt_us as f64 / 1000.0, http_resp.status_code);
+                    println!(
+                        "  Ingress accepted in {:.2}ms (HTTP {})",
+                        ingress_rtt_us as f64 / 1000.0,
+                        http_resp.status_code
+                    );
                 }
                 Err(e) => {
                     println!("  ⚠️ Sequencer rejected probe: {e}");
                     trial_res.ingress_error = Some(e.to_string());
-                    if http_resp.status_code != 200 {
-                        if let Ok(new_stream) = crate::transport::socket::connect_tls_to_addr(
+                    if http_resp.status_code != 200
+                        && let Ok(new_stream) = crate::transport::socket::connect_tls_to_addr(
                             &cfg.network.sequencer_domain,
                             target_socket_addr,
                             Arc::clone(&tls_config),
-                        ).await {
-                            primary_stream = new_stream;
-                        }
+                        )
+                        .await
+                    {
+                        primary_stream = new_stream;
+                        let _ =
+                            warm_ingress_socket(&mut primary_stream, &cfg.network.sequencer_domain)
+                                .await;
                     }
                 }
             }
@@ -926,7 +1295,10 @@ pub async fn calibrate_probe(
             // Await Feed observation
             match tokio::time::timeout(Duration::from_secs(5), feed_rx).await {
                 Ok(Ok(obs)) => {
-                    let feed_lat = obs.observed_at.saturating_duration_since(write_start).as_micros() as u64;
+                    let feed_lat = obs
+                        .observed_at
+                        .saturating_duration_since(write_start)
+                        .as_micros() as u64;
                     println!(
                         "  Feed observed in {:.2}ms: Block #{} (ts: {}, FIFO Rank #{})",
                         feed_lat as f64 / 1000.0,
@@ -942,7 +1314,8 @@ pub async fn calibrate_probe(
                     trial_res.feed_tx_index = Some(obs.feed_tx_index);
                     trial_res.feed_session_generation = obs.session_generation;
                     trial_res.feed_reconnected = obs.session_generation != pre_send_generation;
-                    trial_res.feed_reorg_detected = obs.reorg_detected || feed_session.reorg_detected();
+                    trial_res.feed_reorg_detected =
+                        obs.reorg_detected || feed_session.reorg_detected();
                 }
                 _ => {
                     println!("  ⚠️ Feed observation timed out for probe.");
@@ -951,8 +1324,12 @@ pub async fn calibrate_probe(
             }
 
             // Classify target second boundary matching
-            let (boundary_seq_opt, _) = boundary_task.await.unwrap_or((None, None));
+            let (boundary_seq_opt, _, prev_obs_ns, _) =
+                boundary_task.await.unwrap_or((None, None, None, None));
             trial_res.boundary_target_sequence = boundary_seq_opt;
+            trial_res.prev_block_observed_offset_ms = prev_obs_ns.map(|ns| {
+                (ns as i128 - target_second as i128 * 1_000_000_000) as f64 / 1_000_000.0
+            });
 
             let (classification, matched) = classify_boundary(
                 trial_res.feed_block_sequence,
@@ -971,12 +1348,21 @@ pub async fn calibrate_probe(
                     trial_res.receipt_found = true;
                     let status = r.status();
                     trial_res.receipt_status = Some(status);
-                    if let (Some(feed_seq), Some(feed_idx), Some(feed_h)) = (trial_res.feed_block_sequence, trial_res.feed_tx_index, &trial_res.feed_block_hash) {
+                    if let (Some(feed_seq), Some(feed_idx), Some(feed_h)) = (
+                        trial_res.feed_block_sequence,
+                        trial_res.feed_tx_index,
+                        &trial_res.feed_block_hash,
+                    ) {
                         let rpc_block = r.block_number.unwrap_or(0);
                         let rpc_tx_idx = r.transaction_index.unwrap_or(0);
                         let rpc_hash = format!("0x{:x}", r.block_hash.unwrap_or_default());
-                        let hash_match = feed_h.is_empty() || feed_h.eq_ignore_ascii_case(&rpc_hash);
-                        trial_res.reconciliation_passed = Some(rpc_block == feed_seq && rpc_tx_idx == feed_idx as u64 + 1 && hash_match);
+                        let hash_match =
+                            feed_h.is_empty() || feed_h.eq_ignore_ascii_case(&rpc_hash);
+                        trial_res.reconciliation_passed = Some(
+                            rpc_block == feed_seq
+                                && rpc_tx_idx == feed_idx as u64 + 1
+                                && hash_match,
+                        );
                     }
                     break;
                 }
@@ -987,26 +1373,35 @@ pub async fn calibrate_probe(
             if trial_res.receipt_found {
                 current_nonce += 1;
             } else {
-                let onchain_nonce = provider.get_transaction_count(wallet_addr).await.unwrap_or(current_nonce);
+                let onchain_nonce = provider
+                    .get_transaction_count(wallet_addr)
+                    .await
+                    .unwrap_or(current_nonce);
                 if onchain_nonce > current_nonce {
-                    println!("  ℹ️ Receipt query timed out, but onchain nonce advanced to {onchain_nonce}. Advancing current_nonce.");
+                    println!(
+                        "  ℹ️ Receipt query timed out, but onchain nonce advanced to {onchain_nonce}. Advancing current_nonce."
+                    );
                     current_nonce = onchain_nonce;
                 } else if trial_res.feed_observed {
-                    println!("  ⏳ Transaction was observed in Feed but receipt query timed out. Waiting up to 10s for onchain settlement...");
+                    println!(
+                        "  ⏳ Transaction was observed in Feed but receipt query timed out. Waiting up to 10s for onchain settlement..."
+                    );
                     let settle_deadline = Instant::now() + Duration::from_secs(10);
                     let mut settled = false;
                     while Instant::now() < settle_deadline {
                         tokio::time::sleep(Duration::from_millis(500)).await;
-                        if let Ok(n) = provider.get_transaction_count(wallet_addr).await {
-                            if n > current_nonce {
-                                current_nonce = n;
-                                settled = true;
-                                break;
-                            }
+                        if let Ok(n) = provider.get_transaction_count(wallet_addr).await
+                            && n > current_nonce
+                        {
+                            current_nonce = n;
+                            settled = true;
+                            break;
                         }
                     }
                     if !settled {
-                        println!("  ❌ Halting calibration: onchain nonce state indeterminate for accepted tx with nonce {current_nonce}. Aborting to prevent nonce collision.");
+                        println!(
+                            "  ❌ Halting calibration: onchain nonce state indeterminate for accepted tx with nonce {current_nonce}. Aborting to prevent nonce collision."
+                        );
                         return Ok(None);
                     }
                 } else if !trial_res.ingress_accepted {
@@ -1024,7 +1419,10 @@ pub async fn calibrate_probe(
     // Compute Transfer Function Matrix by Bucket with full statistical distributions
     let mut bucket_stats = Vec::new();
     for &offset in &candidate_offsets {
-        let bucket_trials: Vec<&ProbeTrialResult> = trials.iter().filter(|t| t.candidate_offset_ms == offset).collect();
+        let bucket_trials: Vec<&ProbeTrialResult> = trials
+            .iter()
+            .filter(|t| t.candidate_offset_ms == offset)
+            .collect();
         let total_attempts = bucket_trials.len();
         if total_attempts == 0 {
             continue;
@@ -1036,66 +1434,131 @@ pub async fn calibrate_probe(
         let feed_observed_count = bucket_trials.iter().filter(|t| t.feed_observed).count();
         let p_feed_given_accepted = if ingress_accepted_count > 0 {
             feed_observed_count as f64 / ingress_accepted_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
-        let target_boundary_count = bucket_trials.iter().filter(|t| t.target_block_matched).count();
+        let target_boundary_count = bucket_trials
+            .iter()
+            .filter(|t| t.target_block_matched)
+            .count();
         let p_target_boundary_given_feed = if feed_observed_count > 0 {
             target_boundary_count as f64 / feed_observed_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
-        let premature_count = bucket_trials.iter().filter(|t| t.boundary_classification == BoundaryClassification::Premature).count();
-        let boundary_unresolved_count = bucket_trials.iter().filter(|t| t.boundary_classification == BoundaryClassification::BoundaryUnresolved).count();
-        let intra_second_late_count = bucket_trials.iter().filter(|t| t.boundary_classification == BoundaryClassification::IntraSecondLate).count();
-        let delayed_next_second_count = bucket_trials.iter().filter(|t| t.boundary_classification == BoundaryClassification::DelayedNextSecond).count();
+        let premature_count = bucket_trials
+            .iter()
+            .filter(|t| t.boundary_classification == BoundaryClassification::Premature)
+            .count();
+        let boundary_unresolved_count = bucket_trials
+            .iter()
+            .filter(|t| t.boundary_classification == BoundaryClassification::BoundaryUnresolved)
+            .count();
+        let intra_second_late_count = bucket_trials
+            .iter()
+            .filter(|t| t.boundary_classification == BoundaryClassification::IntraSecondLate)
+            .count();
+        let delayed_next_second_count = bucket_trials
+            .iter()
+            .filter(|t| t.boundary_classification == BoundaryClassification::DelayedNextSecond)
+            .count();
 
-        let rank0_observed_count = bucket_trials.iter().filter(|t| t.feed_tx_index == Some(0)).count();
+        let rank0_observed_count = bucket_trials
+            .iter()
+            .filter(|t| t.feed_tx_index == Some(0))
+            .count();
         let p_rank0_given_feed = if feed_observed_count > 0 {
             rank0_observed_count as f64 / feed_observed_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
         let p_rank0_unconditional = rank0_observed_count as f64 / total_attempts as f64;
 
-        let rank_le1_matches = bucket_trials.iter().filter(|t| t.feed_tx_index.map(|idx| idx <= 1).unwrap_or(false)).count();
+        let rank_le1_matches = bucket_trials
+            .iter()
+            .filter(|t| t.feed_tx_index.map(|idx| idx <= 1).unwrap_or(false))
+            .count();
         let p_rank_le1_given_feed = if feed_observed_count > 0 {
             rank_le1_matches as f64 / feed_observed_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
         let receipt_found_count = bucket_trials.iter().filter(|t| t.receipt_found).count();
         let p_receipt_found_given_accepted = if ingress_accepted_count > 0 {
             receipt_found_count as f64 / ingress_accepted_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
-        let receipt_success_count = bucket_trials.iter().filter(|t| t.receipt_status == Some(true)).count();
+        let receipt_success_count = bucket_trials
+            .iter()
+            .filter(|t| t.receipt_status == Some(true))
+            .count();
         let p_receipt_success_given_accepted = if ingress_accepted_count > 0 {
             receipt_success_count as f64 / ingress_accepted_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
         let p_receipt_success_unconditional = receipt_success_count as f64 / total_attempts as f64;
 
-        let reconciliation_passed_count = bucket_trials.iter().filter(|t| t.reconciliation_passed == Some(true)).count();
+        let reconciliation_passed_count = bucket_trials
+            .iter()
+            .filter(|t| t.reconciliation_passed == Some(true))
+            .count();
         let p_reconciliation_given_receipt = if receipt_found_count > 0 {
             reconciliation_passed_count as f64 / receipt_found_count as f64
-        } else { 0.0 };
+        } else {
+            0.0
+        };
 
         // Overall Win: Ingress Accepted AND Target Boundary Block AND FIFO Rank #0 AND Successful Receipt AND Reconciled AND No Reorg/Reconnect
-        let overall_win_count = bucket_trials.iter().filter(|t| {
-            t.ingress_accepted
-                && t.target_block_matched
-                && t.feed_tx_index == Some(0)
-                && t.receipt_status == Some(true)
-                && t.reconciliation_passed == Some(true)
-                && !t.feed_reorg_detected
-                && !t.feed_reconnected
-        }).count();
+        let overall_win_count = bucket_trials
+            .iter()
+            .filter(|t| {
+                t.ingress_accepted
+                    && t.target_block_matched
+                    && t.feed_tx_index == Some(0)
+                    && t.receipt_status == Some(true)
+                    && t.reconciliation_passed == Some(true)
+                    && !t.feed_reorg_detected
+                    && !t.feed_reconnected
+            })
+            .count();
         let p_overall_win = overall_win_count as f64 / total_attempts as f64;
 
-        let ingress_rtts: Vec<f64> = bucket_trials.iter().filter_map(|t| t.ingress_rtt_us.map(|u| u as f64 / 1000.0)).collect();
-        let mean_ingress = if !ingress_rtts.is_empty() { ingress_rtts.iter().sum::<f64>() / ingress_rtts.len() as f64 } else { 0.0 };
+        let ingress_rtts: Vec<f64> = bucket_trials
+            .iter()
+            .filter_map(|t| t.ingress_rtt_us.map(|u| u as f64 / 1000.0))
+            .collect();
+        let mean_ingress = if !ingress_rtts.is_empty() {
+            ingress_rtts.iter().sum::<f64>() / ingress_rtts.len() as f64
+        } else {
+            0.0
+        };
 
-        let feed_lats: Vec<f64> = bucket_trials.iter().filter_map(|t| t.feed_latency_us.map(|u| u as f64 / 1000.0)).collect();
-        let mean_feed = if !feed_lats.is_empty() { feed_lats.iter().sum::<f64>() / feed_lats.len() as f64 } else { 0.0 };
+        let feed_lats: Vec<f64> = bucket_trials
+            .iter()
+            .filter_map(|t| t.feed_latency_us.map(|u| u as f64 / 1000.0))
+            .collect();
+        let mean_feed = if !feed_lats.is_empty() {
+            feed_lats.iter().sum::<f64>() / feed_lats.len() as f64
+        } else {
+            0.0
+        };
 
-        let sched_errors: Vec<f64> = bucket_trials.iter().map(|t| t.schedule_error_us as f64).collect();
-        let mean_sched_err = if !sched_errors.is_empty() { sched_errors.iter().sum::<f64>() / sched_errors.len() as f64 } else { 0.0 };
+        let sched_errors: Vec<f64> = bucket_trials
+            .iter()
+            .map(|t| t.schedule_error_us as f64)
+            .collect();
+        let mean_sched_err = if !sched_errors.is_empty() {
+            sched_errors.iter().sum::<f64>() / sched_errors.len() as f64
+        } else {
+            0.0
+        };
 
         bucket_stats.push(OffsetBucketStats {
             offset_ms: offset,
@@ -1132,26 +1595,157 @@ pub async fn calibrate_probe(
 
     // Objective function: S* = argmax P(Overall Win | offset)
     // Tie-breaking: Highest P(Rank #0 | Feed), then lowest mean ingress RTT
-    let best_bucket = bucket_stats.iter()
-        .max_by(|a, b| {
-            match a.p_overall_win.partial_cmp(&b.p_overall_win) {
-                Some(std::cmp::Ordering::Equal) | None => {
-                    match a.p_rank0_given_feed.partial_cmp(&b.p_rank0_given_feed) {
-                        Some(std::cmp::Ordering::Equal) | None => {
-                            b.mean_ingress_rtt_ms.partial_cmp(&a.mean_ingress_rtt_ms).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        Some(ord) => ord,
-                    }
+    let best_bucket = bucket_stats
+        .iter()
+        .max_by(|a, b| match a.p_overall_win.partial_cmp(&b.p_overall_win) {
+            Some(std::cmp::Ordering::Equal) | None => {
+                match a.p_rank0_given_feed.partial_cmp(&b.p_rank0_given_feed) {
+                    Some(std::cmp::Ordering::Equal) | None => b
+                        .mean_ingress_rtt_ms
+                        .partial_cmp(&a.mean_ingress_rtt_ms)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    Some(ord) => ord,
                 }
-                Some(ord) => ord,
             }
+            Some(ord) => ord,
         })
         .cloned();
 
     let optimal_offset = best_bucket.as_ref().map(|b| b.offset_ms).unwrap_or(0);
     let p_overall_win_best = best_bucket.as_ref().map(|b| b.p_overall_win).unwrap_or(0.0);
-    let p_rank0_best = best_bucket.as_ref().map(|b| b.p_rank0_given_feed).unwrap_or(0.0);
+    let p_rank0_best = best_bucket
+        .as_ref()
+        .map(|b| b.p_rank0_given_feed)
+        .unwrap_or(0.0);
     let p_accepted_best = best_bucket.as_ref().map(|b| b.p_accepted).unwrap_or(0.0);
+
+    // Empirical left-edge offset. For every trial that saw the last block of
+    // second T-1, `edge = fire - t_obs(prev_block)`. The FIFO window is roughly
+    // [-L_eff, +period], so the *earliest* bin that still hits the target block
+    // is the one with the best FIFO rank. Picking the most populated bin (or the
+    // middle of the window) would voluntarily donate tens of ms of queue.
+    let edge_samples: Vec<(f64, bool, bool, bool)> = trials
+        .iter()
+        .filter_map(|t| {
+            let prev = t.prev_block_observed_offset_ms?;
+            let edge_ms = edge_offset_ms(t.candidate_offset_ms, prev);
+            let hit = t.target_block_matched;
+            let win = hit && t.feed_tx_index == Some(0) && t.receipt_status == Some(true);
+            let premature = t.boundary_classification == BoundaryClassification::Premature;
+            Some((edge_ms, win, hit, premature))
+        })
+        .collect();
+
+    #[derive(Clone, Copy)]
+    struct EdgeBin {
+        center_ms: f64,
+        samples: usize,
+        hit_rate: f64,
+        win_rate: f64,
+        premature: usize,
+    }
+
+    let mut edge_bins: Vec<EdgeBin> = Vec::new();
+    if edge_samples.len() >= 10 {
+        // A fire-time offset can legitimately range from -L_eff (~-50ms) to
+        // +period (~+100ms); scan wide enough to see the premature cliff.
+        let mut edge_bin = -150.0f64;
+        while edge_bin <= 125.0 {
+            let bucket: Vec<&(f64, bool, bool, bool)> = edge_samples
+                .iter()
+                .filter(|(e, _, _, _)| *e >= edge_bin && *e < edge_bin + 5.0)
+                .collect();
+            if !bucket.is_empty() {
+                let n = bucket.len();
+                let hit_rate = bucket.iter().filter(|(_, _, h, _)| *h).count() as f64 / n as f64;
+                let win_rate = bucket.iter().filter(|(_, w, _, _)| *w).count() as f64 / n as f64;
+                let premature = bucket.iter().filter(|(_, _, _, p)| *p).count();
+                edge_bins.push(EdgeBin {
+                    center_ms: edge_bin + 2.5,
+                    samples: n,
+                    hit_rate,
+                    win_rate,
+                    premature,
+                });
+            }
+            edge_bin += 5.0;
+        }
+    }
+
+    let mut optimal_edge_offset_ms: Option<f64> = None;
+    if !edge_bins.is_empty() {
+        // 1) Earliest bin that practically always hits the target block with
+        //    zero premature reverts.
+        let mut chosen = edge_bins
+            .iter()
+            .filter(|b| b.samples >= 5 && b.hit_rate >= 0.95 && b.premature == 0)
+            .min_by(|a, b| {
+                a.center_ms
+                    .partial_cmp(&b.center_ms)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied();
+
+        // 2) Relax the hit-rate requirement if the sample was noisy.
+        if chosen.is_none() {
+            chosen = edge_bins
+                .iter()
+                .filter(|b| b.samples >= 5 && b.hit_rate >= 0.90 && b.premature == 0)
+                .min_by(|a, b| {
+                    a.center_ms
+                        .partial_cmp(&b.center_ms)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied();
+        }
+
+        // 3) Last resort: best combined score, still preferring earlier bins on
+        //    ties (score is quantized by the 5ms grid).
+        if chosen.is_none() {
+            chosen = edge_bins
+                .iter()
+                .filter(|b| b.samples >= 5)
+                .max_by(|a, b| {
+                    let sa = 0.6 * a.hit_rate + 0.4 * a.win_rate;
+                    let sb = 0.6 * b.hit_rate + 0.4 * b.win_rate;
+                    match sa.partial_cmp(&sb) {
+                        Some(std::cmp::Ordering::Equal) | None => {
+                            // Equal score: pick the EARLIER bin (min center).
+                            b.center_ms
+                                .partial_cmp(&a.center_ms)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        Some(ord) => ord,
+                    }
+                })
+                .copied();
+        }
+
+        if let Some(bin) = chosen {
+            optimal_edge_offset_ms = Some(bin.center_ms);
+            println!(
+                "🎯 EMPIRICAL LEFT-EDGE OFFSET = {:+.2} ms after t_obs(last block before T)",
+                bin.center_ms
+            );
+            println!(
+                "   bin: n={}, hit={:.1}%, win={:.1}%, premature={} | total edge samples: {}",
+                bin.samples,
+                bin.hit_rate * 100.0,
+                bin.win_rate * 100.0,
+                bin.premature,
+                edge_samples.len()
+            );
+            let passing: Vec<String> = edge_bins
+                .iter()
+                .filter(|b| b.samples >= 5 && b.hit_rate >= 0.90 && b.premature == 0)
+                .map(|b| format!("{:+.1}({:.0}%)", b.center_ms, b.hit_rate * 100.0))
+                .collect();
+            if !passing.is_empty() {
+                println!("   earliest-safe bins: {}", passing.join(", "));
+            }
+            println!("   Use it as timing.phase_delta_edge_ms for phase_mode = \"adjust\".\n");
+        }
+    }
 
     let artifact = CalibrationArtifact {
         generated_at_secs: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -1173,6 +1767,8 @@ pub async fn calibrate_probe(
         base_fee_multiplier: cfg.timing.base_fee_multiplier,
         max_priority_fee_per_gas: cfg.timing.max_priority_fee_per_gas,
         buckets: bucket_stats.clone(),
+        optimal_edge_offset_ms,
+        edge_sample_count: edge_samples.len(),
     };
 
     // Save artifact to calibration.json
@@ -1184,11 +1780,333 @@ pub async fn calibrate_probe(
     Ok(Some(artifact))
 }
 
+/// Synchronously spins to `target_unix_ns` and sends either the whole TLS 1.3
+/// record or a pre-staged prefix + final byte. Returns the instant the final
+/// byte push started (the fair A/B measurement origin).
+#[cfg(unix)]
+fn arm_and_send(
+    stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    prepared: &crate::transport::prepared_tls::PreparedRecord,
+    target_unix_ns: u64,
+    lead_ms: u64,
+    spin_lead_ms: u64,
+    core_id: usize,
+) -> anyhow::Result<Instant> {
+    use std::os::fd::AsRawFd;
+    crate::transport::execution::pin_thread_to_core(core_id);
+
+    let now_ns = crate::transport::execution::unix_now_ns();
+    let target_instant =
+        Instant::now() + Duration::from_nanos(target_unix_ns.saturating_sub(now_ns));
+    let fd = stream.get_ref().0.as_raw_fd();
+
+    let spin_precision = Duration::from_millis(spin_lead_ms.max(1));
+    let can_prestage = lead_ms > 0
+        && target_instant
+            > Instant::now() + Duration::from_millis(lead_ms) + Duration::from_millis(2);
+
+    if can_prestage {
+        let prestage_instant = target_instant - Duration::from_millis(lead_ms);
+        // Prefix accuracy is not critical; never sleep between the prefix and
+        // the last byte, or a nanosleep overshoot misses T.
+        crate::transport::execution::sleep_then_spin_until(
+            prestage_instant,
+            Duration::from_millis(2),
+        );
+        let (prefix, last_byte) = prepared.split_last_byte();
+        crate::transport::execution::raw_send_all(
+            fd,
+            prefix,
+            Instant::now() + Duration::from_millis(200),
+        )?;
+        crate::transport::execution::sleep_then_spin_until(target_instant, spin_precision);
+        let final_send_start = Instant::now();
+        crate::transport::execution::raw_send_all(
+            fd,
+            last_byte,
+            Instant::now() + Duration::from_millis(500),
+        )?;
+        Ok(final_send_start)
+    } else {
+        crate::transport::execution::sleep_then_spin_until(target_instant, spin_precision);
+        let final_send_start = Instant::now();
+        crate::transport::execution::raw_send_all(
+            fd,
+            &prepared.bytes,
+            Instant::now() + Duration::from_millis(500),
+        )?;
+        Ok(final_send_start)
+    }
+}
+
+/// Zero-gas A/B test of last-byte TLS pre-staging against the live Envoy.
+///
+/// Both arms use the same pre-encrypted TLS 1.3 record and differ only in TCP
+/// fragmentation: the "full" arm pushes the record at the target instant, the
+/// "staged" arm pushes all but the final AEAD byte `lead_ms` earlier.
+pub async fn calibrate_prestage(
+    config_path: &Path,
+    lead_ms: u64,
+    pairs: usize,
+    offset_ms: i64,
+) -> anyhow::Result<()> {
+    println!("\n========================================================");
+    println!("🧪 TLS PRE-STAGING A/B TEST (ZERO GAS)");
+    println!("  Config: {}", config_path.display());
+    println!("  Lead: {lead_ms} ms | Pairs: {pairs} | Offset: {offset_ms:+} ms");
+    println!("  Probe: eth_sendRawTransaction(\"0x00\") — rejected at the RPC layer");
+    println!("========================================================");
+
+    if pairs == 0 {
+        anyhow::bail!("--pairs must be >= 1");
+    }
+
+    let cfg = crate::config::Config::load(config_path)?;
+    crate::transport::execution::lock_process_memory();
+
+    let tls_config = crate::transport::socket::create_tls_config()?;
+    let (ingress, addr) = crate::transport::socket::resolve_pinned_or_dns(
+        &cfg.network.sequencer_domain,
+        cfg.network.selected_ingress_ip.as_deref(),
+    )
+    .await?;
+
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x00\"]}";
+    let payload = crate::signer::format_raw_json_rpc_post(&cfg.network.sequencer_domain, body);
+
+    println!("  Ingress: {ingress} ({addr})");
+    let mut stream = crate::transport::socket::connect_tls_to_addr(
+        &cfg.network.sequencer_domain,
+        addr,
+        Arc::clone(&tls_config),
+    )
+    .await?;
+
+    // Warm the connection and validate that the probe gets a response at all.
+    crate::transport::execution::fast_write_and_flush(
+        &mut stream,
+        &payload,
+        Duration::from_millis(500),
+    )?;
+    crate::transport::execution::drain_http_response(&mut stream, Duration::from_secs(2))
+        .await
+        .map_err(|e| anyhow::anyhow!("Warm-up probe failed: {e}"))?;
+    println!("  ✅ Connection warm; starting interleaved A/B schedule...\n");
+
+    let mut full_hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
+    let mut staged_hist = Histogram::<u64>::new_with_bounds(1, 10_000_000, 3)?;
+    let mut full_failures = 0usize;
+    let mut staged_failures = 0usize;
+
+    for pair in 0..pairs {
+        let base_second = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 3;
+        // Alternate which arm gets the first second of the pair so a monotonic
+        // ingress trend cannot systematically favour one arm.
+        let staged_first = pair % 2 == 1;
+
+        for arm in 0..2u64 {
+            let staged = if arm == 0 {
+                staged_first
+            } else {
+                !staged_first
+            };
+            let target_second = base_second + arm;
+            let target_unix_ns =
+                (target_second as i128 * 1_000_000_000 + offset_ms as i128 * 1_000_000) as u64;
+
+            // Re-encrypt with a fresh TLS record sequence number ~200ms early.
+            let prep_at = target_unix_ns.saturating_sub(200_000_000);
+            let now_ns = crate::transport::execution::unix_now_ns();
+            if prep_at > now_ns {
+                tokio::time::sleep(Duration::from_nanos(prep_at - now_ns)).await;
+            }
+
+            let prepared =
+                match crate::transport::prepared_tls::preencrypt_request(&mut stream, &payload) {
+                    crate::transport::prepared_tls::PreEncryptOutcome::Ready(record) => record,
+                    crate::transport::prepared_tls::PreEncryptOutcome::Fallback(reason) => {
+                        anyhow::bail!(
+                            "Pre-staging requires a clean single TLS 1.3 record: {reason}"
+                        )
+                    }
+                    crate::transport::prepared_tls::PreEncryptOutcome::Poisoned(e) => {
+                        println!("  ⚠️ pre-encrypt failed ({e}); reconnecting socket");
+                        if staged {
+                            staged_failures += 1;
+                        } else {
+                            full_failures += 1;
+                        }
+                        stream = crate::transport::socket::connect_tls_to_addr(
+                            &cfg.network.sequencer_domain,
+                            addr,
+                            Arc::clone(&tls_config),
+                        )
+                        .await?;
+                        let _ =
+                            warm_ingress_socket(&mut stream, &cfg.network.sequencer_domain).await;
+                        continue;
+                    }
+                };
+
+            // Leave 15ms for the scoped thread to spawn/pin, plus the lead.
+            let spin_lead_ms = if staged { lead_ms + 15 } else { 15 };
+            let arm_start_ns = target_unix_ns.saturating_sub(spin_lead_ms * 1_000_000);
+            let now_ns = crate::transport::execution::unix_now_ns();
+            if arm_start_ns > now_ns {
+                tokio::time::sleep(Duration::from_nanos(arm_start_ns - now_ns)).await;
+            }
+
+            let core_id = cfg.timing.primary_core_id;
+            let spin_lead_ms = cfg.timing.spin_lead_time_ms;
+            let staged_lead = if staged { lead_ms } else { 0 };
+            let send_result = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        arm_and_send(
+                            &mut stream,
+                            &prepared,
+                            target_unix_ns,
+                            staged_lead,
+                            spin_lead_ms,
+                            core_id,
+                        )
+                    })
+                    .join()
+            })
+            .map_err(|_| anyhow::anyhow!("pre-stage arm thread panicked"))?;
+
+            let final_send_start = match send_result {
+                Ok(start) => start,
+                Err(e) => {
+                    println!(
+                        "  ⚠️ {} arm send failed: {e}",
+                        if staged { "staged" } else { "full" }
+                    );
+                    if staged {
+                        staged_failures += 1;
+                    } else {
+                        full_failures += 1;
+                    }
+                    stream = crate::transport::socket::connect_tls_to_addr(
+                        &cfg.network.sequencer_domain,
+                        addr,
+                        Arc::clone(&tls_config),
+                    )
+                    .await?;
+                    let _ = warm_ingress_socket(&mut stream, &cfg.network.sequencer_domain).await;
+                    continue;
+                }
+            };
+
+            match crate::transport::execution::drain_http_response_timed(
+                &mut stream,
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                Ok((_resp, first_byte_at)) => {
+                    let rtt_us = first_byte_at
+                        .saturating_duration_since(final_send_start)
+                        .as_micros() as u64;
+                    let _ = if staged {
+                        staged_hist.record(rtt_us)
+                    } else {
+                        full_hist.record(rtt_us)
+                    };
+                    print!(
+                        "\r  Pair {:>3}/{pairs}  {} arm RTT: {:>6.2} ms   ",
+                        pair + 1,
+                        if staged { "staged" } else { "full  " },
+                        rtt_us as f64 / 1000.0
+                    );
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => {
+                    println!(
+                        "\n  ⚠️ {} arm response failed: {e}",
+                        if staged { "staged" } else { "full" }
+                    );
+                    if staged {
+                        staged_failures += 1;
+                    } else {
+                        full_failures += 1;
+                    }
+                    stream = crate::transport::socket::connect_tls_to_addr(
+                        &cfg.network.sequencer_domain,
+                        addr,
+                        Arc::clone(&tls_config),
+                    )
+                    .await?;
+                    let _ = warm_ingress_socket(&mut stream, &cfg.network.sequencer_domain).await;
+                }
+            }
+        }
+    }
+    println!("\n");
+
+    let fmt = |h: &Histogram<u64>, q: f64| h.value_at_quantile(q) as f64 / 1000.0;
+    println!("📊 PRE-STAGING A/B RESULT (time from final byte to first response byte)");
+    println!("┌─────────────┬────────┬──────────┬──────────┬──────────┬──────────┐");
+    println!("│ Arm         │ N      │ p50      │ p90      │ p99      │ Failures │");
+    println!("├─────────────┼────────┼──────────┼──────────┼──────────┼──────────┤");
+    println!(
+        "│ Full record │ {:<6} │ {:>6.2}ms │ {:>6.2}ms │ {:>6.2}ms │ {:<8} │",
+        full_hist.len(),
+        fmt(&full_hist, 0.50),
+        fmt(&full_hist, 0.90),
+        fmt(&full_hist, 0.99),
+        full_failures
+    );
+    println!(
+        "│ Pre-staged  │ {:<6} │ {:>6.2}ms │ {:>6.2}ms │ {:>6.2}ms │ {:<8} │",
+        staged_hist.len(),
+        fmt(&staged_hist, 0.50),
+        fmt(&staged_hist, 0.90),
+        fmt(&staged_hist, 0.99),
+        staged_failures
+    );
+    println!("└─────────────┴────────┴──────────┴──────────┴──────────┴──────────┘");
+
+    let full_p90 = fmt(&full_hist, 0.90).max(0.001);
+    let staged_p90 = fmt(&staged_hist, 0.90);
+    let improvement = 1.0 - staged_p90 / full_p90;
+    println!(
+        "  p90 delta:         {:+.1}% (staged vs full)",
+        improvement * 100.0
+    );
+
+    if staged_hist.len() >= 20
+        && full_hist.len() >= 20
+        && staged_failures == 0
+        && improvement > 0.05
+    {
+        println!(
+            "\n✅ VERDICT: ENABLE pre-staging — set timing.prestage_lead_ms = {lead_ms} (primary socket only)."
+        );
+    } else {
+        println!(
+            "\n❌ VERDICT: DO NOT ENABLE pre-staging from this sample.\n   Re-run at a congested offset (e.g. --offset-ms 0) with more pairs, or keep prestage_lead_ms = 0."
+        );
+    }
+    println!(
+        "   Note: this test schedules against whole-second boundaries. A positive result at offset 0\n   still needs one corroborating run at your calibrated S*.\n"
+    );
+
+    Ok(())
+}
+
 fn print_transfer_matrix_table(artifact: &CalibrationArtifact) {
     println!("📊 EMPIRICAL TRANSFER FUNCTION MATRIX (S* OBJECTIVE OPTIMIZATION)");
-    println!("┌─────────────┬─────────┬──────────────┬──────────────┬──────────────┬──────────────┬──────────────┬──────────────┬──────────────┐");
-    println!("│ Offset (ms) │ Att/Acc │ P(Accept)    │ P(Bound|Feed)│ P(Rank0|Feed)│ P(RecOK|Acc) │ P(Win All)   │ Mean Ingress │ SchedErr(µs) │");
-    println!("├─────────────┼─────────┼──────────────┼──────────────┼──────────────┼──────────────┼──────────────┼──────────────┼──────────────┤");
+    println!(
+        "┌─────────────┬─────────┬──────────────┬──────────────┬──────────────┬──────────────┬──────────────┬──────────────┬──────────────┐"
+    );
+    println!(
+        "│ Offset (ms) │ Att/Acc │ P(Accept)    │ P(Bound|Feed)│ P(Rank0|Feed)│ P(RecOK|Acc) │ P(Win All)   │ Mean Ingress │ SchedErr(µs) │"
+    );
+    println!(
+        "├─────────────┼─────────┼──────────────┼──────────────┼──────────────┼──────────────┼──────────────┼──────────────┼──────────────┤"
+    );
     for b in &artifact.buckets {
         println!(
             "│ {:>11} │ {:>3}/{:<3} │ {:>11.1}% │ {:>11.1}% │ {:>11.1}% │ {:>11.1}% │ {:>11.1}% │ {:>10.2}ms │ {:>+11.1}µs │",
@@ -1204,14 +2122,28 @@ fn print_transfer_matrix_table(artifact: &CalibrationArtifact) {
             b.mean_schedule_error_us
         );
         if b.boundary_unresolved_count > 0 {
-            println!("  ⚠️ Warning: Bucket {:+}ms had {} unresolved boundary sequence(s)", b.offset_ms, b.boundary_unresolved_count);
+            println!(
+                "  ⚠️ Warning: Bucket {:+}ms had {} unresolved boundary sequence(s)",
+                b.offset_ms, b.boundary_unresolved_count
+            );
         }
     }
-    println!("└─────────────┴─────────┴──────────────┴──────────────┴──────────────┴──────────────┴──────────────┴──────────────┴──────────────┘");
-    println!("🎯 EMPIRICAL OPTIMAL LEAD TIME S* = {:+} ms (P(Win All): {:.1}%, P(Rank0|Feed): {:.1}%, P(Bound|Feed): {:.1}%, P(Accept): {:.1}%)\n",
-        artifact.optimal_offset_ms, artifact.p_overall_win * 100.0, artifact.p_rank0_given_feed * 100.0,
-        artifact.buckets.iter().find(|b| b.offset_ms == artifact.optimal_offset_ms).map(|b| b.p_target_boundary_given_feed * 100.0).unwrap_or(0.0),
-        artifact.p_accepted * 100.0);
+    println!(
+        "└─────────────┴─────────┴──────────────┴──────────────┴──────────────┴──────────────┴──────────────┴──────────────┴──────────────┘"
+    );
+    println!(
+        "🎯 EMPIRICAL OPTIMAL LEAD TIME S* = {:+} ms (P(Win All): {:.1}%, P(Rank0|Feed): {:.1}%, P(Bound|Feed): {:.1}%, P(Accept): {:.1}%)\n",
+        artifact.optimal_offset_ms,
+        artifact.p_overall_win * 100.0,
+        artifact.p_rank0_given_feed * 100.0,
+        artifact
+            .buckets
+            .iter()
+            .find(|b| b.offset_ms == artifact.optimal_offset_ms)
+            .map(|b| b.p_target_boundary_given_feed * 100.0)
+            .unwrap_or(0.0),
+        artifact.p_accepted * 100.0
+    );
 }
 
 pub async fn verify_l1_sequencer(
@@ -1236,12 +2168,18 @@ pub async fn verify_l1_sequencer(
     println!("--------------------------------------------------------");
     println!("  Result: isBatchPoster = {is_batch_poster}");
     if is_batch_poster {
-        println!("  ✅ VERIFIED: Signer {sequencer_signer} is an AUTHORIZED BatchPoster in the configured Ethereum L1 SequencerInbox contract ({inbox_address})!");
+        println!(
+            "  ✅ VERIFIED: Signer {sequencer_signer} is an AUTHORIZED BatchPoster in the configured Ethereum L1 SequencerInbox contract ({inbox_address})!"
+        );
         println!("✨ Cryptographic root of trust successfully anchored to Ethereum Mainnet.\n");
         Ok(true)
     } else {
         println!("  ❌ FAILED: Signer {sequencer_signer} is NOT an authorized BatchPoster on L1!");
-        Err(anyhow::anyhow!("Signer {} is not authorized on L1 SequencerInbox {}", sequencer_signer, inbox_address))
+        Err(anyhow::anyhow!(
+            "Signer {} is not authorized on L1 SequencerInbox {}",
+            sequencer_signer,
+            inbox_address
+        ))
     }
 }
 
@@ -1250,15 +2188,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edge_offset_is_fire_minus_left_edge() {
+        // Fire at T+5ms, left edge observed at T-80ms -> the shot is 85ms after
+        // the FIFO window opened.
+        assert!((edge_offset_ms(5, -80.0) - 85.0).abs() < 1e-9);
+        // Both relative to T: offset - prev_offset.
+        assert!((edge_offset_ms(-10, -90.0) - 80.0).abs() < 1e-9);
+        assert!((edge_offset_ms(0, -2.5) - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn test_classify_boundary_exact() {
-        let (class, matched) = classify_boundary(Some(100), Some(1700000002), 1700000002, Some(100));
+        let (class, matched) =
+            classify_boundary(Some(100), Some(1700000002), 1700000002, Some(100));
         assert_eq!(class, BoundaryClassification::ExactTargetBoundary);
         assert!(matched);
     }
 
     #[test]
     fn test_classify_boundary_intra_second_late() {
-        let (class, matched) = classify_boundary(Some(105), Some(1700000002), 1700000002, Some(100));
+        let (class, matched) =
+            classify_boundary(Some(105), Some(1700000002), 1700000002, Some(100));
         assert_eq!(class, BoundaryClassification::IntraSecondLate);
         assert!(!matched);
     }
@@ -1272,7 +2222,8 @@ mod tests {
 
     #[test]
     fn test_classify_boundary_delayed_next_second() {
-        let (class, matched) = classify_boundary(Some(110), Some(1700000003), 1700000002, Some(100));
+        let (class, matched) =
+            classify_boundary(Some(110), Some(1700000003), 1700000002, Some(100));
         assert_eq!(class, BoundaryClassification::DelayedNextSecond);
         assert!(!matched);
     }
@@ -1297,7 +2248,8 @@ mod tests {
     fn test_schedule_error_calculation() {
         let target_second: u64 = 1700000002;
         let offset_ms: i64 = -15;
-        let target_unix_ns = ((target_second as i64 * 1_000_000_000) + (offset_ms * 1_000_000)) as u64;
+        let target_unix_ns =
+            ((target_second as i64 * 1_000_000_000) + (offset_ms * 1_000_000)) as u64;
         assert_eq!(target_unix_ns, 1700000001985000000);
 
         // Fired 25,000 ns (25 µs) late:
@@ -1311,5 +2263,3 @@ mod tests {
         assert_eq!(schedule_error_early, -10);
     }
 }
-
-

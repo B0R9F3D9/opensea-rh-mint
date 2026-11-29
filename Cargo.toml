@@ -49,5 +49,7 @@ url = "2.5"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# unwind (not abort) so a panicking fallback worker cannot kill a primary shot
+# that already reached the sequencer; the bridge turns JoinError into a Result.
+panic = "unwind"
 strip = true
